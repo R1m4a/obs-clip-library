@@ -26,7 +26,8 @@ import subprocess
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.30"               # bump on every update; the Clips tab reloads itself when this changes
+VERSION = "1.31"
+ORIGINALS_FOLDER = "Originals"
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".m4v")
 DISCORD_LIMIT_MB = 20          # Discord free upload limit (Aug 2026)
 FIT_TARGET_BYTES = 19_000_000  # aim a bit under the limit
@@ -124,13 +125,99 @@ def find_ffprobe(ffmpeg):
 
 
 def resolve_clip(name):
-    """Return the full path for a clip name, refusing anything outside the folder."""
-    if not name or os.path.basename(name) != name or name.startswith("."):
+    """Return a safe full path for a clip relative to the configured folder."""
+    if not name or name.startswith("."):
         return None
-    fp = os.path.join(state["folder"], name)
+    rel = name.replace("\\", "/")
+    if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        return None
+    parts = rel.split("/")
+    if any(not part or part in (".", "..") or part.startswith(".") for part in parts):
+        return None
+    root = os.path.abspath(state["folder"] or "")
+    fp = os.path.abspath(os.path.join(root, *parts))
+    try:
+        if os.path.commonpath((root, fp)) != root:
+            return None
+    except ValueError:
+        return None
     if os.path.isfile(fp) and name.lower().endswith(VIDEO_EXTS):
         return fp
     return None
+
+
+def original_path(fp, destination_dir=None):
+    """Mirror a clip under clips/Originals, using the destination's game folder."""
+    root = os.path.abspath(state["folder"] or "")
+    source = os.path.abspath(fp)
+    game_dir = os.path.abspath(destination_dir or os.path.dirname(source))
+    try:
+        source_rel = os.path.relpath(source, root)
+        rel_dir = os.path.relpath(game_dir, root)
+    except ValueError:
+        return None
+    if source_rel != "." and source_rel.split(os.sep, 1)[0].lower() == ORIGINALS_FOLDER.lower():
+        return None
+    if rel_dir.startswith(".." + os.sep) or rel_dir == "..":
+        return None
+    if rel_dir != "." and rel_dir.split(os.sep, 1)[0].lower() == ORIGINALS_FOLDER.lower():
+        return None
+    name = os.path.basename(source)
+    stem, ext = os.path.splitext(name)
+    while stem.lower().endswith(" - trim"):
+        stem = stem[:-7].rstrip()
+    return os.path.join(root, ORIGINALS_FOLDER, rel_dir, stem + ext)
+
+
+def move_with_retry(source, target):
+    last = None
+    for _ in range(10):
+        try:
+            os.rename(source, target)
+            return
+        except OSError as e:
+            last = e
+            time.sleep(0.35)
+    raise OSError("Couldn't move file after retries: %s" % last)
+
+
+def archive_original(fp, destination_dir=None):
+    """Move the pre-edit clip to Originals/<destination game folder>."""
+    target = original_path(fp, destination_dir)
+    if not target:
+        return None
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.exists(target):
+        return None
+    move_with_retry(fp, target)
+    return target
+
+
+def in_library(path):
+    try:
+        return os.path.commonpath((os.path.abspath(state["folder"]), os.path.abspath(path))) == os.path.abspath(state["folder"])
+    except (TypeError, ValueError):
+        return False
+
+
+def create_folder(name):
+    name = BAD_NAME_CHARS.sub("", (name or "").strip()).strip().rstrip(". ")
+    if not name or name in (".", "..") or name.lower() == ORIGINALS_FOLDER.lower():
+        raise ValueError("Enter a valid game folder name.")
+    target = os.path.join(os.path.abspath(state["folder"]), name)
+    if os.path.exists(target):
+        raise ValueError("A folder with this name already exists.")
+    os.makedirs(target)
+    return {"ok": True, "name": name}
+
+
+def clip_name(fp):
+    """Return a stable forward-slash relative name for a clip path."""
+    try:
+        rel = os.path.relpath(os.path.abspath(fp), os.path.abspath(state["folder"]))
+    except (TypeError, ValueError):
+        return os.path.basename(fp)
+    return rel.replace(os.sep, "/")
 
 
 def run(cmd, timeout):
@@ -145,6 +232,10 @@ def unique_path(folder, base, ext):
         p = os.path.join(folder, "%s (%d)%s" % (base, i, ext))
         i += 1
     return p
+
+
+def is_edit_file(path):
+    return os.path.splitext(os.path.basename(path))[0].lower().endswith(" - trim")
 
 
 def push_event(kind, name):
@@ -361,25 +452,31 @@ def list_clips():
     global _meta_busy
     folder = state["folder"]
     clips, missing = [], []
+    folders = []
     if folder and os.path.isdir(folder):
-        for entry in os.scandir(folder):
-            if entry.is_file() and entry.name.lower().endswith(VIDEO_EXTS) \
-                    and not entry.name.startswith("."):
-                st = entry.stat()
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            folders.extend(clip_name(os.path.join(root, d)) for d in dirs)
+            for filename in files:
+                if not filename.lower().endswith(VIDEO_EXTS) or filename.startswith("."):
+                    continue
+                fp = os.path.join(root, filename)
+                name = clip_name(fp)
+                st = os.stat(fp)
                 with _meta_lock:
-                    d = _meta.get(meta_key(entry.path, st))
+                    d = _meta.get(meta_key(fp, st))
                 if d is None and time.time() - st.st_mtime > 2:
-                    missing.append(entry.path)
+                    missing.append(fp)
                 with _trims_lock:
-                    tr = _trims.get(entry.name)
-                    mx = _mixes.get(entry.name)
-                clips.append({"name": entry.name, "size": st.st_size,
+                    tr = _trims.get(name)
+                    mx = _mixes.get(name)
+                clips.append({"name": name, "size": st.st_size,
                               "mtime": st.st_mtime, "duration": d, "trim": tr, "mix": mx})
     clips.sort(key=lambda c: c["mtime"], reverse=True)
     if missing and state["ffprobe"] and not _meta_busy:
         _meta_busy = True
         threading.Thread(target=fill_durations, args=(missing,), daemon=True).start()
-    return {"folder": folder, "clips": clips, "ffmpeg": bool(state["ffmpeg"]),
+    return {"folder": folder, "folders": sorted(folders, key=str.casefold), "clips": clips, "ffmpeg": bool(state["ffmpeg"]),
             "limitMB": DISCORD_LIMIT_MB, "windows": os.name == "nt", "version": VERSION,
             "trackNames": load_prefs().get("track_names", {}), "obsTrackNames": dict(_obs_track_names)}
 
@@ -735,8 +832,8 @@ def do_trim(d, out_path=None):
         msg = (r.stderr or "").strip().splitlines()
         raise ValueError("ffmpeg failed: " + (msg[-1] if msg else "unknown error"))
     if not out_path:
-        push_event("created", os.path.basename(out))
-    return {"ok": True, "name": os.path.basename(out), "size": os.path.getsize(out)}
+        push_event("created", clip_name(out))
+    return {"ok": True, "name": clip_name(out), "size": os.path.getsize(out)}
 
 
 def rename_clip(name, new):
@@ -758,9 +855,9 @@ def rename_clip(name, new):
     for _ in range(6):  # the player may still hold the file for a moment
         try:
             os.rename(fp, target)
-            forget_trim(name, os.path.basename(target))
-            push_event("renamed", os.path.basename(target))
-            return {"ok": True, "name": os.path.basename(target)}
+            forget_trim(name, clip_name(target))
+            push_event("renamed", clip_name(target))
+            return {"ok": True, "name": clip_name(target)}
         except OSError as e:
             last = e
             time.sleep(0.5)
@@ -879,9 +976,24 @@ def save_trim_as(d):
     if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(fp)):
         raise ValueError("Pick a different name. Saving over the original clip isn't allowed.")
     tmp = path + ".part" + ext                       # write beside it first, so a failure never wipes an existing file
+    rel_out = clip_name(path) if in_library(path) else ""
+    in_originals = rel_out.split("/", 1)[0].lower() == ORIGINALS_FOLDER.lower()
+    rel_source = os.path.relpath(os.path.abspath(fp), os.path.abspath(state["folder"]))
+    source_in_originals = rel_source.split(os.sep, 1)[0].lower() == ORIGINALS_FOLDER.lower()
+    should_archive = bool(d.get("keepOriginal", True)) and in_library(path) and in_library(fp) and not in_originals and not source_in_originals
+    archived = None
     try:
         r = do_trim(d, out_path=tmp)
+        if should_archive:
+            archived = archive_original(fp, os.path.dirname(path))
         os.replace(tmp, path)
+    except Exception:
+        if archived and os.path.exists(archived) and not os.path.exists(fp):
+            try:
+                move_with_retry(archived, fp)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp):
             try:
@@ -891,9 +1003,45 @@ def save_trim_as(d):
     prefs["export_dir"] = os.path.dirname(path)
     save_prefs(prefs)
     _last_export["path"] = path
-    if os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(os.path.abspath(state["folder"])):
-        push_event("created", os.path.basename(path))   # saved into the clips folder: show it in the library
-    return {"ok": True, "path": path, "name": os.path.basename(path), "size": r["size"]}
+    if in_library(path) and not in_originals:
+        push_event("created", clip_name(path))
+    return {"ok": True, "path": path, "name": clip_name(path), "size": r["size"]}
+
+
+def save_trim_auto(d):
+    """Save the edit beside the clip, then archive the source in Originals/<game>."""
+    fp = resolve_clip(d.get("name", ""))
+    if not fp:
+        raise ValueError("Clip not found.")
+    ext = ".webm" if fp.lower().endswith(".webm") else ".mp4"
+    stem = os.path.splitext(os.path.basename(fp))[0]
+    if stem.lower().endswith(" - trim"):
+        out = fp
+    else:
+        out = unique_path(os.path.dirname(fp), stem + " - trim", ext)
+    tmp = out + ".part" + ext
+    archived = None
+    try:
+        result = do_trim(d, out_path=tmp)
+        if d.get("keepOriginal", True):
+            archived = archive_original(fp)
+        os.replace(tmp, out)
+    except Exception:
+        if archived and os.path.exists(archived) and not os.path.exists(fp):
+            try:
+                move_with_retry(archived, fp)
+            except OSError:
+                pass
+        raise
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    _last_export["path"] = out
+    push_event("created", clip_name(out))
+    return {"ok": True, "path": out, "name": clip_name(out), "size": result["size"]}
 
 
 def reveal_last_export():
@@ -1159,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/copy": lambda: copy_to_clipboard(data.get("name", "")),
                 "/api/copy-trim": lambda: copy_trimmed(data),
                 "/api/saveas": lambda: save_trim_as(data),
+                "/api/save-auto": lambda: save_trim_auto(data),
+                "/api/folder": lambda: create_folder(data.get("name", "")),
                 "/api/reveal-export": reveal_last_export,
                 "/api/trackname": lambda: set_track_name(data.get("k", 0), data.get("name", "")),
                 "/api/setmix": lambda: set_mix(data.get("name", ""), data.get("mix")),
@@ -1286,7 +1436,7 @@ def on_frontend_event(event):
             pass
         if path and not state["folder_setting"]:
             state["folder"] = os.path.dirname(path)
-        push_event("saved", os.path.basename(path))
+        push_event("saved", clip_name(path))
         play_sound()
     elif event == obs.OBS_FRONTEND_EVENT_PROFILE_CHANGED and not state["folder_setting"]:
         state["folder"] = detect_recording_folder()
@@ -1453,7 +1603,8 @@ PAGE = r"""<!doctype html>
 <title>Clips</title>
 <style>
 :root{--bg:#16181d;--panel:#1f2229;--panel2:#272b34;--panel3:#30353f;--line:#343944;--text:#e8eaf0;--dim:#9299a8;
---accent:#476be6;--accent2:#5c7cf0;--accentbg:rgba(71,107,230,.16);--ok:#2fbf71;--bad:#e5484d;--warn:#e8a33d}
+ --accent:#476be6;--accent2:#5c7cf0;--accentbg:rgba(71,107,230,.16);--ok:#2fbf71;--bad:#e5484d;--warn:#e8a33d;
+ --ease-out:cubic-bezier(.23,1,.32,1)}
 *{box-sizing:border-box}html,body{margin:0;height:100%}
 body{background:var(--bg);color:var(--text);font:13px/1.4 "Segoe UI",system-ui,sans-serif;overflow:hidden}
 button{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:7px;
@@ -1513,7 +1664,11 @@ button.link:hover{color:var(--text)}button.link[hidden]{display:none}
 @media (max-width:760px){.tlab .tn{max-width:80px}.tlab input[type=range]{width:46px}.tlab .tv{display:none}}
 .notice{margin:10px 12px 0;padding:9px 12px;border-radius:7px;background:#3a2f1a;color:#f3d39b;font-size:12px}
 .notice[hidden]{display:none}
-.scroll{flex:1;overflow:auto}
+.scroll,.ed,.side,.main{scrollbar-width:thin;scrollbar-color:var(--accent) transparent}.scroll{flex:1;overflow:auto}
+.scroll::-webkit-scrollbar,.ed::-webkit-scrollbar,.side::-webkit-scrollbar,.main::-webkit-scrollbar{width:7px;height:7px}
+.scroll::-webkit-scrollbar-track,.ed::-webkit-scrollbar-track,.side::-webkit-scrollbar-track,.main::-webkit-scrollbar-track{background:transparent}
+.scroll::-webkit-scrollbar-thumb,.ed::-webkit-scrollbar-thumb,.side::-webkit-scrollbar-thumb,.main::-webkit-scrollbar-thumb{background:var(--accent);border-radius:999px;border:2px solid transparent;background-clip:padding-box}
+.scroll::-webkit-scrollbar-thumb:hover,.ed::-webkit-scrollbar-thumb:hover,.side::-webkit-scrollbar-thumb:hover,.main::-webkit-scrollbar-thumb:hover{background:var(--accent2);background-clip:padding-box}
 #grid{padding:4px 14px 20px}
 .day{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);margin:16px 2px 8px;font-weight:600}
 .day span{font-weight:400;text-transform:none;letter-spacing:0;margin-left:6px}
@@ -1558,6 +1713,8 @@ input.rename{width:100%;padding:2px 6px;font:inherit;font-weight:500}
 .list{display:none}
 .main{display:flex;flex-direction:column;gap:10px;padding:12px;min-width:0;overflow-x:hidden}
 .stage{background:#000;border-radius:9px;overflow:hidden;display:flex;align-items:center;justify-content:center;aspect-ratio:16/9;position:relative}
+.clip-nav{position:absolute;z-index:3;top:50%;transform:translateY(-50%);width:42px;height:72px;padding:0;border:0;border-radius:9px;background:rgba(0,0,0,.42);color:#fff;font-size:34px;line-height:1;opacity:0;transition:opacity 140ms ease,background 140ms ease;cursor:pointer}
+.clip-nav.prev{left:10px}.clip-nav.next{right:10px}.stage:hover .clip-nav,.stage:focus-within .clip-nav{opacity:1}.clip-nav:hover{background:rgba(0,0,0,.7)}.clip-nav:disabled{opacity:0!important;pointer-events:none}
 video{width:100%;height:100%;object-fit:contain;display:block;cursor:pointer}
 video::-webkit-media-controls-fullscreen-button{display:none}
 .stage:fullscreen{border-radius:0;background:#000}
@@ -1569,8 +1726,7 @@ video::-webkit-media-controls-fullscreen-button{display:none}
 .stage.sized{flex:none!important;aspect-ratio:auto!important;height:var(--sh)}
 @media (min-width:880px){
  .ed{grid-template-columns:minmax(0,1fr) 300px;grid-template-rows:minmax(0,1fr);overflow:hidden}
- .main{min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
- .main::-webkit-scrollbar{display:none;width:0;height:0}
+ .main{min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:var(--accent) transparent}
  .stage{flex:1;min-height:0;aspect-ratio:auto}
  .side{padding:12px 12px 12px 0;overflow:auto}
 }
@@ -1607,6 +1763,23 @@ label.chk{display:flex;align-items:center;gap:5px;color:var(--dim);cursor:pointe
 #barFill{height:100%;background:var(--ok);width:0;transition:width .15s,background .15s}
 #barFill.over{background:var(--bad)}
 .hint{color:var(--dim);font-size:11px}
+.folderbar{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:0 0 8px}
+.foldertop{display:flex;align-items:center;gap:8px;min-width:0}
+.foldertitle{font-size:12px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foldercount{margin-left:auto;color:var(--dim);font-size:11px;white-space:nowrap}
+.folderadd{white-space:nowrap;padding:4px 7px;color:var(--dim)}.folderadd:hover{color:var(--text);border-color:var(--accent)}
+.breadcrumbs{display:flex;gap:4px;align-items:center;min-width:0;overflow:auto}
+.crumb{background:transparent;border:0;color:var(--dim);padding:3px 4px;white-space:nowrap;cursor:pointer}
+.crumb:hover,.crumb.current{color:var(--text)}
+.crumb.current{font-weight:650}
+.foldergrid{display:flex;gap:6px;overflow-x:auto;overflow-y:hidden;padding:7px 2px 6px;scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:var(--accent) transparent}
+.foldergrid::-webkit-scrollbar{height:5px}.foldergrid::-webkit-scrollbar-track{background:transparent}.foldergrid::-webkit-scrollbar-thumb{background:var(--accent);border-radius:999px}
+.foldercard{flex:0 0 auto;min-width:112px;scroll-snap-align:start;text-align:left;border:1px solid var(--line);background:var(--panel);padding:7px 9px;border-radius:8px;color:var(--text);cursor:pointer;transition:transform 140ms var(--ease-out),border-color 140ms ease,background 140ms ease}
+.foldercard:hover{border-color:var(--accent);background:var(--panel3)}
+.foldercard:active{transform:scale(.97)}
+.foldercard .foldername{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.foldercard .foldermeta{display:block;color:var(--dim);font-size:11px;margin-top:2px}
+.folderback{flex:0 0 auto}
 .row{display:flex;gap:6px;flex-wrap:wrap}.row button{flex:1}
 .keys{color:var(--dim);font-size:11px;line-height:1.8;padding:0 2px}
 #toasts{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;gap:6px;
@@ -1635,6 +1808,7 @@ label.chk{display:flex;align-items:center;gap:5px;color:var(--dim);cursor:pointe
       <button class="danger" id="selDel">Delete</button></span>
     <button id="refresh" title="Refresh">Refresh</button>
   </div>
+  <div class="folders" id="folders"></div>
   <div class="notice" id="ffNotice" hidden>ffmpeg wasn't found, so thumbnails and trimming are off.
     Install it with <b>winget install Gyan.FFmpeg</b>, then reload the script in Tools → Scripts.</div>
   <div class="scroll"><div id="grid"></div></div>
@@ -1646,7 +1820,7 @@ label.chk{display:flex;align-items:center;gap:5px;color:var(--dim);cursor:pointe
   </div>
   <div class="ed">
     <div class="main">
-      <div class="stage" id="stage"><video id="video" playsinline preload="auto" controlslist="nofullscreen nodownload" disablepictureinpicture></video></div>
+      <div class="stage" id="stage"><video id="video" playsinline preload="auto" controlslist="nofullscreen nodownload" disablepictureinpicture></video><button class="clip-nav prev" id="prevClip" title="Previous clip" aria-label="Previous clip">‹</button><button class="clip-nav next" id="nextClip" title="Next clip" aria-label="Next clip">›</button></div>
       <div id="grip" title="Drag to resize the video. Double-click to fit."><span></span></div>
       <div class="tl">
         <div class="tlrow"><div class="tlsp"></div>
@@ -1674,7 +1848,8 @@ label.chk{display:flex;align-items:center;gap:5px;color:var(--dim);cursor:pointe
         <div class="stats" id="stats"></div>
         <div class="bar"><div id="barFill"></div></div>
         <div class="hint" id="barHint"></div>
-        <button class="primary wide" id="saveCopy">Save trim as…</button>
+        <label class="chk save-original"><input type="checkbox" id="keepOriginal" checked> Save original in Originals</label>
+        <div class="row"><button class="primary" id="saveAuto">Edit in current folder</button><button id="saveCopy">Edit + sort…</button></div>
       </div>
       <div class="box">
         <div class="label">Share</div>
@@ -1690,7 +1865,7 @@ const $ = s => document.querySelector(s);
 const video = $('#video'), track = $('#track');
 let info = {clips: [], limitMB: 20, ffmpeg: true, windows: true};
 let lastSig = '', lastEvent = null, current = null, dur = 0, sel = {a: 0, b: 0}, newNames = new Set(), restore = null;
-let query = '', renaming = false;
+let query = '', renaming = false, browse = '', allMode = false, navList = [];
 const LIMIT = () => info.limitMB * 1e6;
 const PAGE_VERSION = '__VERSION__';
 let updateOffered = false;
@@ -1711,6 +1886,8 @@ async function api(path, body) {
 }
 const enc = encodeURIComponent;
 const stem = n => n.replace(/\.[^.]+$/, '');
+const baseName = n => stem(n.split('/').pop());
+const isOriginal = n => n.split('/')[0].toLowerCase() === 'originals';
 const mb = b => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(1) + ' MB';
 function tfmt(s, dec = 1) { if (!isFinite(s) || s < 0) s = 0; const m = Math.floor(s / 60), x = s - m * 60;
   return m + ':' + (x < 10 ? '0' : '') + x.toFixed(dec); }
@@ -1744,9 +1921,103 @@ function thumbEl(c, cls) {
 }
 
 // ---------------- Library ----------------
+function scopePrefix() { return browse ? browse + '/' : ''; }
+function directClips() {
+  const prefix = scopePrefix();
+  return info.clips.filter(c => {
+    if (!c.name.startsWith(prefix)) return false;
+    const rest = c.name.slice(prefix.length);
+    return rest && !rest.includes('/');
+  });
+}
+function childFolders() {
+  const prefix = scopePrefix(), out = new Set();
+  for (const folder of (info.folders || [])) {
+    if (!folder.startsWith(prefix)) continue;
+    const rest = folder.slice(prefix.length), slash = rest.indexOf('/');
+    if (slash < 0) out.add(rest);
+    else if (slash > 0) out.add(rest.slice(0, slash));
+  }
+  return [...out].sort((a, b) => {
+    const ao = a.toLowerCase() === 'originals', bo = b.toLowerCase() === 'originals';
+    if (ao !== bo) return ao ? -1 : 1;
+    return a.localeCompare(b);
+  });
+}
+function renderFolders() {
+  const bar = $('#folders'); bar.className = 'folderbar'; bar.innerHTML = '';
+  const parts = browse ? browse.split('/') : [];
+  const top = el('div', 'foldertop');
+  const trail = el('div', 'breadcrumbs');
+  const add = (label, value, current) => {
+    const b = el('button', 'crumb' + (current ? ' current' : ''), label);
+    b.onclick = () => { browse = value; render(); };
+    trail.append(b);
+  };
+  add('All clips', '', !browse);
+  let path = '';
+  for (const part of parts) {
+    path = path ? path + '/' + part : part;
+    add(part, path, path === browse);
+  }
+  if (browse) {
+    const up = browse.includes('/') ? browse.slice(0, browse.lastIndexOf('/')) : '';
+    const back = el('button', 'folderback', '← Up');
+    back.onclick = () => { browse = up; render(); };
+    top.append(back);
+  }
+  const title = el('div', 'foldertitle', browse || 'All clips');
+  const count = el('div', 'foldercount', directClips().length + ' clips');
+  const addFolder = el('button', 'folderadd', '+ New game folder');
+  addFolder.onclick = async () => {
+    const name = prompt('New game folder name:');
+    if (!name || !name.trim()) return;
+    try { const r = await api('/api/folder', {name: name.trim()}); browse = r.name; await loadClips(true); toast('Folder created', r.name, 'ok'); }
+    catch (e) { toast('Couldn\'t create folder', e.message, 'bad'); }
+  };
+  const all = el('button', 'folderadd', allMode ? 'Show current folder' : 'View all clips');
+  all.onclick = () => { allMode = !allMode; browse = ''; render(); };
+  top.append(title, trail, count, all, addFolder); bar.append(top);
+  const grid = el('div', 'foldergrid');
+  for (const folder of childFolders()) {
+    const value = browse ? browse + '/' + folder : folder;
+    const total = info.clips.filter(c => c.name === value || c.name.startsWith(value + '/')).length;
+    const card = el('button', 'foldercard');
+    card.onclick = () => { browse = value; render(); };
+    card.append(el('span', 'foldername', folder), el('span', 'foldermeta', total + ' clips'));
+    grid.append(card);
+  }
+  if (grid.childElementCount) bar.append(grid);
+}
 function visible() {
   const q = query.toLowerCase();
-  return info.clips.filter(c => !q || c.name.toLowerCase().includes(q));
+  if (q) return info.clips.filter(c => baseName(c.name).toLowerCase().includes(q) && (!isOriginal(c.name) || browse.toLowerCase().startsWith('originals')));
+  if (allMode) return info.clips.filter(c => !isOriginal(c.name));
+  return directClips();
+}
+function navigationClips() {
+  if (navList.length) return navList;
+  const list = visible();
+  if (current && list.some(c => c.name === current.name)) return list;
+  return current && isOriginal(current.name) ? directClips() : list;
+}
+function navigateClip(step) {
+  if (renaming) return;
+  const list = navigationClips(), at = list.findIndex(c => c.name === (current && current.name));
+  if (at < 0 || list.length < 2) return;
+  const target = (at + step + list.length) % list.length;
+  openClip(list[target].name);
+}
+function adjacentClip(name) {
+  const list = navigationClips(), at = list.findIndex(c => c.name === name);
+  if (at < 0) return null;
+  return list[at + 1]?.name || list[at - 1]?.name || null;
+}
+function updateNavButtons() {
+  const list = navigationClips(), at = list.findIndex(c => c.name === (current && current.name));
+  const enabled = at >= 0 && list.length > 1;
+  $('#prevClip').disabled = !enabled;
+  $('#nextClip').disabled = !enabled;
 }
 function groups(list) {
   const out = []; let cur = null;
@@ -1758,7 +2029,8 @@ async function loadClips(force) {
   try { info = await api('/api/clips'); } catch (e) { return; }
   checkVersion();
   $('#ffNotice').hidden = info.ffmpeg;
-  $('#count').textContent = info.clips.length ? info.clips.length + (info.clips.length === 1 ? ' clip' : ' clips') : '';
+  const libraryCount = info.clips.filter(c => !isOriginal(c.name)).length;
+  $('#count').textContent = libraryCount ? libraryCount + (libraryCount === 1 ? ' clip' : ' clips') : '';
   if (current) { const c = info.clips.find(x => x.name === current.name); if (c) { current = c; drawInfo(); } }
   const sig = info.clips.map(c => c.name + c.size + c.mtime + c.duration).join('|');
   if (sig === lastSig && !force) return;
@@ -1797,6 +2069,7 @@ $('#selDel').onclick = async () => {
 };
 
 function render() {
+  renderFolders();
   const g = $('#grid'), sc = g.parentNode.scrollTop; g.innerHTML = '';
   const list = visible();
   if (!list.length) {
@@ -1817,7 +2090,7 @@ function render() {
       if (c.duration) th.append(el('span', 'badge dur', dfmt(c.duration)));
       const bd = el('span', 'badge size' + (c.size > LIMIT() ? ' over' : ''), mb(c.size));
       bd.title = c.size > LIMIT() ? 'Over Discord\'s free ' + info.limitMB + ' MB limit' : 'Fits on Discord'; th.append(bd);
-      const meta = el('div', 'meta'); const n = el('div', 'name', stem(c.name)); n.title = c.name;
+      const meta = el('div', 'meta'); const n = el('div', 'name', baseName(c.name)); n.title = c.name;
       meta.append(n, el('div', 'sub', clock(c.mtime)));
       card.append(th, meta);
       card.onclick = () => { if (renaming) return; if (picked.size) togglePick(c.name, card); else openClip(c.name); };
@@ -1828,6 +2101,7 @@ function render() {
   }
   g.parentNode.scrollTop = sc;
   updateSel();
+  updateNavButtons();
   setTimeout(() => newNames.clear(), 4000);
 }
 $('#search').oninput = e => { query = e.target.value; render(); };
@@ -1862,7 +2136,7 @@ window.addEventListener('resize', hideMenu); window.addEventListener('blur', hid
 function startRename(c, nameEl) {
   if (!nameEl || renaming) return;
   renaming = true;
-  const input = el('input', 'rename'); input.value = stem(c.name); input.spellcheck = false;
+  const input = el('input', 'rename'); input.value = baseName(c.name); input.spellcheck = false;
   const old = nameEl.textContent; nameEl.textContent = ''; nameEl.append(input);
   input.focus(); input.select();
   let done = false;
@@ -1870,7 +2144,7 @@ function startRename(c, nameEl) {
     if (done) return; done = true;
     const v = input.value.trim();
     renaming = false;
-    if (!save || !v || v === stem(c.name)) { nameEl.textContent = old; return; }
+    if (!save || !v || v === baseName(c.name)) { nameEl.textContent = old; return; }
     nameEl.textContent = v;
     if (current && current.name === c.name) unloadVideo();
     try {
@@ -1900,10 +2174,15 @@ async function deleteClip(name) {
 function openClip(name, keep) {
   flushTrim(); flushMix(); ensureCtx();
   const c = info.clips.find(x => x.name === name); if (!c) return;
+  if (!navList.length || !navList.some(x => x.name === name)) {
+    const list = visible();
+    navList = list.some(x => x.name === name) ? [...list] : (isOriginal(name) ? [...directClips()] : [...list]);
+  }
   current = c; dur = 0; sel = {a: 0, b: 0}; restore = keep || null;
-  $('#nameInput').value = stem(c.name);
+  $('#nameInput').value = baseName(c.name);
   $('#library').hidden = true; $('#editor').hidden = false;
   $('#saveCopy').disabled = !info.ffmpeg;
+  $('#saveAuto').disabled = !info.ffmpeg || isOriginal(c.name);
   $('#copy').disabled = !info.windows;
   disarmDelete();
   const strip = $('#strip'); strip.hidden = true;
@@ -1912,11 +2191,18 @@ function openClip(name, keep) {
   video.src = '/video/' + enc(c.name) + '?m=' + c.mtime; video.load();
   resetMixer(c);
   loadPackets(c);
-  draw(); drawInfo();
+  draw(); drawInfo(); updateNavButtons();
 }
 function unloadVideo() { video.pause(); video.removeAttribute('src'); video.load(); unloadTracks(); }
-function closeEditor() { flushTrim(); flushMix(); if (updateOffered) { location.reload(); return; } if (isFs()) exitFs(); unloadVideo(); current = null; $('#editor').hidden = true; $('#library').hidden = false; loadClips(true); }
+function closeEditor() { flushTrim(); flushMix(); if (updateOffered) { location.reload(); return; } if (isFs()) exitFs(); unloadVideo(); current = null; navList = []; $('#editor').hidden = true; $('#library').hidden = false; loadClips(true); }
 $('#back').onclick = closeEditor;
+$('#prevClip').onclick = () => navigateClip(-1);
+$('#nextClip').onclick = () => navigateClip(1);
+document.addEventListener('keydown', e => {
+  if (!current || e.target.closest('input,textarea,button')) return;
+  if (e.key === 'ArrowLeft') { e.preventDefault(); navigateClip(-1); }
+  if (e.key === 'ArrowRight') { e.preventDefault(); navigateClip(1); }
+});
 
 video.addEventListener('loadedmetadata', () => {
   dur = video.duration || 0; sel = {a: 0, b: dur};
@@ -2235,30 +2521,46 @@ $('#play').onclick = togglePlay;
 
 async function saveTrim() {
   if (!current || !dur) return;
-  flushTrim(); video.pause();
+  const name = current.name;
+  const followName = adjacentClip(name);
+  flushTrim(); flushMix(); unloadVideo();
   busy('Choose where to save it…');
   try {
-    flushMix();
-    const r = await api('/api/saveas', {name: current.name, start: sel.a, end: sel.b, mix: mixOut()});
+    const r = await api('/api/saveas', {name, start: sel.a, end: sel.b, mix: mixOut(), keepOriginal: $('#keepOriginal').checked});
     busy('');
-    if (r.cancelled) return;
+    if (r.cancelled) { openClip(name); return; }
     toast('Saved (' + mb(r.size) + ')', r.path, 'ok', {label: 'Show', fn: () => api('/api/reveal-export', {}).catch(() => {})}, 7000);
-    loadClips(true);
-  } catch (e) { busy(''); toast('Couldn\'t save', e.message, 'bad', null, 8000); }
+    await loadClips(true);
+    if (followName && info.clips.some(c => c.name === followName)) { navList = []; openClip(followName); } else closeEditor();
+  } catch (e) { busy(''); openClip(name); toast('Couldn\'t save', e.message, 'bad', null, 8000); }
 }
 $('#saveCopy').onclick = () => saveTrim();
+async function saveAuto() {
+  if (!current || !dur) return;
+  const name = current.name;
+  flushTrim(); flushMix(); unloadVideo();
+  busy('Saving to game folder…');
+  try {
+    const r = await api('/api/save-auto', {name, start: sel.a, end: sel.b, mix: mixOut(), keepOriginal: $('#keepOriginal').checked});
+    busy('');
+    toast('Saved to game folder (' + mb(r.size) + ')', r.path, 'ok', {label: 'Show', fn: () => api('/api/reveal-export', {}).catch(() => {})}, 7000);
+    await loadClips(true);
+    if (info.clips.some(c => c.name === r.name)) openClip(r.name); else closeEditor();
+  } catch (e) { busy(''); openClip(name); toast('Couldn\'t save', e.message, 'bad', null, 8000); }
+}
+$('#saveAuto').onclick = () => saveAuto();
 
 // rename
 const nameIn = $('#nameInput');
 nameIn.addEventListener('keydown', e => {
   if (e.key === 'Enter') nameIn.blur();
-  if (e.key === 'Escape') { nameIn.value = stem(current.name); nameIn.blur(); }
+  if (e.key === 'Escape') { nameIn.value = baseName(current.name); nameIn.blur(); }
   e.stopPropagation();
 });
 nameIn.addEventListener('blur', async () => {
   if (!current) return;
   const v = nameIn.value.trim(), old = current.name;
-  if (!v || v === stem(old)) { nameIn.value = stem(old); return; }
+  if (!v || v === baseName(old)) { nameIn.value = baseName(old); return; }
   const keep = {t: video.currentTime, a: sel.a, b: sel.b};
   unloadVideo();
   try { const r = await api('/api/rename', {name: old, newName: v}); await loadClips(true);
@@ -2295,9 +2597,13 @@ $('#del').onclick = async () => {
   if (!b.classList.contains('armed')) { b.classList.add('armed'); b.textContent = 'Click again'; armTimer = setTimeout(disarmDelete, 3000); return; }
   disarmDelete();
   const name = current.name;
+  const list = navigationClips(), at = list.findIndex(c => c.name === name);
+  const nextName = list.length > 1 ? list[at + 1]?.name || list[at - 1]?.name : null;
   unloadVideo(); busy('Moving to Recycle Bin…');
   try { await api('/api/delete', {name}); busy(''); toast('Moved to Recycle Bin', name);
-    closeEditor(); }
+    await loadClips(true);
+    if (nextName && info.clips.some(c => c.name === nextName)) { navList = []; openClip(nextName); }
+    else closeEditor(); }
   catch (e) { busy(''); toast('Delete failed', e.message, 'bad'); openClip(name); }
 };
 
