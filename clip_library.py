@@ -26,7 +26,7 @@ import subprocess
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.31"
+VERSION = "1.32"
 ORIGINALS_FOLDER = "Originals"
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".m4v")
 DISCORD_LIMIT_MB = 20          # Discord free upload limit (Aug 2026)
@@ -980,13 +980,17 @@ def save_trim_as(d):
     in_originals = rel_out.split("/", 1)[0].lower() == ORIGINALS_FOLDER.lower()
     rel_source = os.path.relpath(os.path.abspath(fp), os.path.abspath(state["folder"]))
     source_in_originals = rel_source.split(os.sep, 1)[0].lower() == ORIGINALS_FOLDER.lower()
-    should_archive = bool(d.get("keepOriginal", True)) and in_library(path) and in_library(fp) and not in_originals and not source_in_originals
+    keep_original = bool(d.get("keepOriginal", True))
+    should_archive = keep_original and in_library(path) and in_library(fp) and not in_originals and not source_in_originals
+    should_cleanup = in_library(path) and in_library(fp) and not in_originals and not source_in_originals and os.path.abspath(path) != os.path.abspath(fp)
     archived = None
     try:
         r = do_trim(d, out_path=tmp)
         if should_archive:
             archived = archive_original(fp, os.path.dirname(path))
         os.replace(tmp, path)
+        if should_cleanup and os.path.exists(fp):
+            delete_clip(d.get("name", ""))
     except Exception:
         if archived and os.path.exists(archived) and not os.path.exists(fp):
             try:
@@ -1023,9 +1027,12 @@ def save_trim_auto(d):
     archived = None
     try:
         result = do_trim(d, out_path=tmp)
-        if d.get("keepOriginal", True):
+        keep_original = bool(d.get("keepOriginal", True))
+        if keep_original:
             archived = archive_original(fp)
         os.replace(tmp, out)
+        if not keep_original and os.path.abspath(out) != os.path.abspath(fp) and os.path.exists(fp):
+            delete_clip(d.get("name", ""))
     except Exception:
         if archived and os.path.exists(archived) and not os.path.exists(fp):
             try:
