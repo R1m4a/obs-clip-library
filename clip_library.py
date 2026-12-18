@@ -25,6 +25,7 @@ import threading
 import subprocess
 import errno
 import tempfile
+from collections import deque
 from contextlib import contextmanager
 from functools import wraps
 import weakref
@@ -33,7 +34,7 @@ import stat
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.48-edit"
+VERSION = "1.49.2-edit"
 DEFAULT_PORT = 8766
 ORIGINALS_FOLDER = "Originals"
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".m4v")
@@ -398,8 +399,10 @@ def forget_trim(name, new_name=None):
         m = _mixes.pop(name, None)
         if m and new_name:
             _mixes[new_name] = m
-    save_trims()
-    save_mixes()
+    if t is not None:
+        save_trims()
+    if m is not None:
+        save_mixes()
 
 
 _mixes = {}                     # clip name -> {"vols": [...], "mutes": [...]} per audio track
@@ -901,6 +904,9 @@ def report_progress(job, label, seconds, duration, started):
 
 
 def run_export(cmd, timeout, job, label, duration):
+    queue = getattr(threading.current_thread(), "clip_queue", None)
+    if queue and queue.closed:
+        raise ValueError("Export cancelled.")
     if not job:
         return run(cmd, timeout)
     args = [cmd[0], "-nostdin", "-progress", "pipe:1", "-nostats"] + cmd[1:]
@@ -910,6 +916,11 @@ def run_export(cmd, timeout, job, label, duration):
         # Drain progress continuously, keeping diagnostics on a separate stream.
         with tempfile.TemporaryFile() as errors, subprocess.Popen(
                 args, stdout=subprocess.PIPE, stderr=errors, creationflags=NO_WINDOW) as proc:
+            if queue:
+                with queue.lock:
+                    queue.process = proc
+                    if queue.closed:
+                        proc.kill()
             timer = threading.Timer(timeout, proc.kill)
             timer.start()
             try:
@@ -924,6 +935,9 @@ def run_export(cmd, timeout, job, label, duration):
             errors.seek(0)
             return subprocess.CompletedProcess(args, proc.returncode, stderr=errors.read().decode("utf-8", "replace"))
     finally:
+        if queue:
+            with queue.lock:
+                queue.process = None
         with _exports_lock:
             _exports.pop(job, None)
 
@@ -944,7 +958,15 @@ def do_trim(d, out_path=None):
 
     stem = os.path.splitext(os.path.basename(fp))[0]
     folder = os.path.dirname(fp)
-    plan = audio_plan(d.get("mix"), len(audio_tracks(fp)))
+    mix = clean_mix(d.get("mix"))
+    track_count = len(audio_tracks(fp)) if mix else 0
+    if mix and not track_count:
+        raise ValueError("Could not verify the audio tracks. Reopen the clip before exporting this mix.")
+    plan = audio_plan(mix, track_count)
+    if start > 0:
+        length = duration_of(fp)
+        if length and start >= length:
+            raise ValueError("The selection starts after the end of the clip.")
 
     # Seeking into a stream copy can include an entire previous GOP. Decode a
     # partial selection for a frame-accurate edit; whole clips can keep their video.
@@ -1036,8 +1058,11 @@ def do_trim(d, out_path=None):
               ([] if webm else ["-movflags", "+faststart"]) + [out]
         timeout = 120
 
+    # FFmpeg can otherwise exit successfully after writing just the container header.
+    cmd[1:1] = ["-abort_on", "empty_output+empty_output_stream"]
     r = run_export(cmd, timeout, job, label, dur)
     if use_nvenc and r.returncode != 0:
+        inputs[1:1] = ["-abort_on", "empty_output+empty_output_stream"]
         r = run_export(inputs + cpu + output, timeout, job, "Exact · CPU fallback", dur)
     if r.returncode != 0 or not os.path.isfile(out):
         try:
@@ -1053,6 +1078,7 @@ def do_trim(d, out_path=None):
 
 @file_change
 def rename_clip(name, new):
+    ensure_not_pending(name)
     fp = resolve_clip(name)
     if not fp:
         raise ValueError("Clip not found.")
@@ -1194,9 +1220,11 @@ def file_version(path):
         return None
 
 
-def render_edit(d, fp, target, *, replace=False, organize_source=True):
+def render_edit(d, fp, target, *, replace=False, organize_source=True, expected=None):
     """Render privately, publish the finished file, then handle the original."""
     source_version = file_version(fp)
+    if expected and expected != (fp, source_version, os.path.realpath(os.path.dirname(target))):
+        raise ValueError("The clip or destination changed while queued. Open it again and retry.")
     if source_version is None:
         raise ValueError("Clip not found.")
     source_name = clip_name(fp)
@@ -1210,6 +1238,13 @@ def render_edit(d, fp, target, *, replace=False, organize_source=True):
         if not size:
             raise ValueError("The encoder produced an empty clip.")
         with _file_lock:
+            if expected and (getattr(threading.current_thread(), "clip_queue").closed
+                             or os.path.realpath(folder) != expected[2] or not in_library(folder)):
+                raise ValueError("Export cancelled or destination changed.")
+            if organize_source:
+                ensure_not_pending(source_name)
+            if replace and in_library(target):
+                ensure_not_pending(clip_name(target))
             if resolve_clip(source_name) != fp or file_version(fp) != source_version:
                 raise ValueError("The source clip changed during saving. Open it again and retry.")
             if replace:
@@ -1270,22 +1305,28 @@ def export_trim(d):
     return render_edit(d, fp, target, organize_source=False)
 
 
-def organize_clip(d):
+def organize_paths(d):
+    fp = source_clip(d)
+    rel = d.get("folder")
+    if not isinstance(rel, str):
+        raise ValueError("Choose a destination folder.")
+    parts = rel.replace("\\", "/").split("/") if rel else []
+    if any(not p or p.startswith(".") or BAD_NAME_CHARS.search(p) or p.endswith((".", " "))
+           for p in parts):
+        raise ValueError("Choose a folder inside the library.")
+    folder = os.path.abspath(os.path.join(state["folder"], *parts))
+    if not in_library(folder) or in_originals(folder) or not os.path.isdir(folder):
+        raise ValueError("Choose an existing game folder or the library root.")
+    return fp, folder
+
+
+def organize_clip(d, *, expected=None):
     mode = d.get("mode")
     if mode not in ("move", "edit"):
         raise ValueError("Choose move or edit.")
     with _file_lock:
-        fp = source_clip(d)
-        rel = d.get("folder")
-        if not isinstance(rel, str):
-            raise ValueError("Choose a destination folder.")
-        parts = rel.replace("\\", "/").split("/") if rel else []
-        if any(not p or p.startswith(".") or BAD_NAME_CHARS.search(p) or p.endswith((".", " "))
-               for p in parts):
-            raise ValueError("Choose a folder inside the library.")
-        folder = os.path.abspath(os.path.join(state["folder"], *parts))
-        if not in_library(folder) or in_originals(folder) or not os.path.isdir(folder):
-            raise ValueError("Choose an existing game folder or the library root.")
+        fp, folder = organize_paths(d)
+        ensure_not_pending(d["name"])
         if mode == "move":
             target = fp
             if not os.path.samefile(folder, os.path.dirname(fp)):
@@ -1293,7 +1334,131 @@ def organize_clip(d):
                 forget_trim(clip_name(fp), clip_name(target))
                 push_event("renamed", clip_name(target))
             return {"ok": True, "name": clip_name(target), "path": target, "size": os.path.getsize(target)}
-    return render_edit(dict(d, mode="copy"), fp, edited_path(fp, folder))
+    return render_edit(dict(d, mode="copy"), fp, edited_path(fp, folder), expected=expected)
+
+
+class ExportQueue:
+    """One lazy worker. Acquire _file_lock before lock, never while holding it."""
+    LIMIT = 50
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.jobs = {}
+        self.pending = {}
+        self.waiting = deque()
+        self.worker = self.process = None
+        self.closed = False
+
+    def submit(self, d):
+        job = d.get("job")
+        if not isinstance(job, str) or not job.strip() or len(job) > 128:
+            raise ValueError("Provide a unique job ID.")
+        if d.get("mode") != "edit":
+            raise ValueError("Only edits can be queued.")
+        with _file_lock, self.lock:
+            if self.closed:
+                raise ValueError("Export queue is closing.")
+            if job in self.jobs:
+                raise ValueError("This job ID has already been submitted.")
+            fp, folder = organize_paths(d)
+            ensure_not_pending(d["name"])
+            version = file_version(fp)
+            if not version:
+                raise ValueError("Clip not found.")
+            if len(self.jobs) >= self.LIMIT:
+                oldest = next((k for k, v in self.jobs.items() if v["status"] in ("done", "error")), None)
+                if oldest is None:
+                    raise ValueError("Export queue is full.")
+                del self.jobs[oldest]
+            row = dict(job=job, name=clip_name(fp), status="queued", label="Queued", percent=0, eta=None)
+            self.jobs[job] = row
+            key = os.path.normcase(os.path.realpath(fp))
+            self.pending[key] = job
+            self.waiting.append((d, row, key, (fp, version, os.path.realpath(folder))))
+            if not self.worker:
+                self.worker = threading.Thread(target=self.run, name="Clip Library exports", daemon=True)
+                self.worker.clip_queue = self
+                self.worker.start()
+        push_event("queue", row["name"])
+        return {"ok": True, "job": job}
+
+    def snapshot(self):
+        with self.lock:
+            rows = [dict(row) for row in self.jobs.values()]
+            for row in rows:
+                if row["status"] == "running":
+                    row.update(export_progress(row["job"]))
+            return {"jobs": rows}
+
+    def run(self):
+        while True:
+            with self.lock:
+                if self.closed or not self.waiting:
+                    self.worker = None
+                    return
+                d, row, key, expected = self.waiting.popleft()
+                row.update(status="running", label="Preparing")
+            try:
+                result = organize_clip(d, expected=expected)
+                outcome = dict(status="done", label="Saved", percent=100, result=result)
+            except Exception as exc:
+                outcome = dict(status="error", label="Failed", error=str(exc))
+            with self.lock:
+                self.pending.pop(key, None)
+                row.update(outcome)
+                push_event("queue", row["name"])
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.waiting.clear()
+            worker = self.worker
+            if self.process:
+                self.process.kill()
+        # An export that already published its output must finish handling the
+        # source before the next instance can reuse the same paths.
+        if worker:
+            worker.join(timeout=2)
+        with _file_lock, self.lock:
+            self.pending.clear()
+            self.jobs.clear()
+
+
+_queue = ExportQueue()
+
+
+def ensure_not_pending(name):
+    fp = resolve_clip(name)
+    if fp:
+        key = os.path.normcase(os.path.realpath(fp))
+        with _queue.lock:
+            if key in _queue.pending and threading.current_thread() is not _queue.worker:
+                raise ValueError("This clip is queued for export. Wait until it finishes.")
+
+
+@file_change
+def move_many(data):
+    names = data.get("names")
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        raise ValueError("Select clips to move.")
+    moved, failed = [], []
+    # Snapshot before moving so a newly published file cannot become a later input.
+    sources = {}
+    for name in names:
+        sources.setdefault(os.path.normcase(name), name)
+    existing = []
+    for name in sources.values():
+        if resolve_clip(name):
+            existing.append(name)
+        else:
+            failed.append({"name": name, "error": "Clip not found."})
+    for name in existing:
+        try:
+            result = organize_clip({"mode": "move", "name": name, "folder": data.get("folder")})
+            moved.append({"from": name, "name": result["name"]})
+        except (OSError, ValueError) as error:
+            failed.append({"name": name, "error": str(error)})
+    return {"ok": True, "moved": moved, "failed": failed}
 
 
 def reveal_last_export():
@@ -1386,6 +1551,8 @@ def delete_clips(names):
     items = [(n, fp) for n, fp in items if fp]
     if not items:
         raise ValueError("No clips to delete.")
+    for name, _ in items:
+        ensure_not_pending(name)
     for i in range(0, len(items), 40):           # keep each PowerShell command a sane length
         chunk = items[i:i + 40]
         if os.name == "nt":
@@ -1411,11 +1578,16 @@ def delete_clips(names):
 
 @file_change
 def delete_clip(name):
+    ensure_not_pending(name)
     fp = resolve_clip(name)
     if not fp:
         raise ValueError("Clip not found.")
     last_err = ""
+    original = file_version(fp)
+    queue = getattr(threading.current_thread(), "clip_queue", None)
     for _ in range(6):  # the player may still hold the file for a moment
+        if (queue and queue.closed) or file_version(fp) != original:
+            raise ValueError("Deletion cancelled or the recording changed.")
         if os.name == "nt":
             r = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                      "Add-Type -AssemblyName Microsoft.VisualBasic; "
@@ -1511,6 +1683,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(list_clips())
             elif path == "/api/progress":
                 self._json(export_progress(q.get("job", [""])[0]))
+            elif path == "/api/queue":
+                self._json(_queue.snapshot())
             elif path == "/api/events":
                 self._json(get_events(int(q.get("since", ["0"])[0])))
             elif path.startswith("/video/"):
@@ -1534,6 +1708,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(404, b"{}")
                 else:
                     self._serve_file(ap, "audio/mp4")
+            elif path.startswith("/tracks/"):
+                fp = resolve_clip(path[len("/tracks/"):])
+                self._json({"tracks": audio_tracks(fp) if fp else []})
             elif path.startswith("/packets/"):
                 self._json(packets_json(path[len("/packets/"):]))
             elif path.startswith("/strip/"):
@@ -1561,6 +1738,8 @@ class Handler(BaseHTTPRequestHandler):
             routes = {
                 "/api/trim": lambda: export_trim(data),
                 "/api/organize": lambda: organize_clip(data),
+                "/api/move-many": lambda: move_many(data),
+                "/api/queue": lambda: _queue.submit(data),
                 "/api/rename": lambda: rename_clip(data.get("name", ""), data.get("newName", "")),
                 "/api/copy": lambda: copy_to_clipboard(data.get("name", "")),
                 "/api/copy-trim": lambda: copy_trimmed(data),
@@ -1730,7 +1909,8 @@ def script_defaults(settings):
 
 def script_update(settings):
     state["folder_setting"] = obs.obs_data_get_string(settings, "folder") or ""
-    state["folder"] = state["folder_setting"] or default_library_folder()
+    with _file_lock:
+        state["folder"] = state["folder_setting"] or default_library_folder()
     state["port"] = obs.obs_data_get_int(settings, "port") or DEFAULT_PORT
     state["ffmpeg_setting"] = obs.obs_data_get_string(settings, "ffmpeg") or ""
     state["ffmpeg"] = find_ffmpeg()
@@ -1782,6 +1962,9 @@ def refresh_track_names():
 
 
 def script_load(settings):
+    global _queue
+    if _queue.closed:
+        _queue = ExportQueue()
     load_meta()
     load_trims()
     load_mixes()
@@ -1794,6 +1977,7 @@ def script_load(settings):
 
 
 def script_unload():
+    _queue.close()
     try:
         obs.timer_remove(refresh_track_names)
     except Exception:
@@ -1882,6 +2066,16 @@ kbd{font:11px "Segoe UI",sans-serif;background:var(--panel3);border:1px solid va
 input{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:6px 9px;outline:none}
 input:focus{border-color:var(--accent)}
 .view{position:absolute;inset:0;display:flex;flex-direction:column}
+body.exporting .view{bottom:54px}
+#jobs{position:fixed;z-index:20;inset:auto 0 0;background:var(--panel);border-top:1px solid var(--line);padding:8px 14px;height:54px}
+#jobs summary{cursor:pointer;display:flex;align-items:center;gap:12px;line-height:20px}
+#jobTitle{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+#jobTime{font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;white-space:nowrap}
+#jobMeter{width:100%;height:6px;accent-color:var(--accent)}
+#jobList{position:absolute;bottom:100%;left:0;right:0;max-height:36vh;overflow:auto;background:var(--panel);border-top:1px solid var(--line)}
+#jobList div{padding:9px 14px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#jobList span{display:block;color:var(--dim);font-size:12px}
+.card.pending{opacity:.6}
 .view[hidden]{display:none}
 .top{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
 .top h1{font-size:15px;margin:0;font-weight:600}.top .count{color:var(--dim)}.sp{flex:1}
@@ -1918,7 +2112,7 @@ button.link:hover{color:var(--text)}button.link[hidden]{display:none}
 .lane{position:relative;width:100%;min-width:0;height:36px;border-radius:7px;background:var(--panel);border:1px solid var(--line);
  overflow:hidden;cursor:pointer}
 .lane .wv{position:absolute;inset:3px 0;background:var(--tc);opacity:.18;transform-origin:center;transition:transform .08s,opacity .15s}
-.lane .wv.ready{opacity:.95;-webkit-mask-size:100% 100%;mask-size:100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+.lane .wv.ready{opacity:.95;mask-size:var(--span,100%) 100%;mask-position:var(--pan,0%) center;mask-repeat:no-repeat}
 .lane.muted .wv{opacity:.22;filter:grayscale(1)}
 .lane .lsh{position:absolute;top:0;bottom:0;background:rgba(10,11,14,.68);pointer-events:none}
 .lane .lsh.l{left:0}.lane .lsh.r{right:0}
@@ -1995,7 +2189,12 @@ video::-webkit-media-controls-fullscreen-button{display:none}
 
 #track{position:relative;height:60px;flex:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;
  cursor:pointer;touch-action:none;user-select:none;overflow:visible}
-#strip{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;border-radius:7px;opacity:.9;pointer-events:none}
+.stripClip{position:absolute;inset:0;overflow:hidden;border-radius:7px;pointer-events:none}
+#zoomTools{display:flex;align-items:center;gap:8px}
+#zoomTools[hidden]{display:none}
+#zoomPan{min-width:0;flex:1;accent-color:var(--accent)}
+#zoomReset{font-variant-numeric:tabular-nums;padding:3px 8px;min-height:26px}
+#strip{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;transform-origin:left center;transform:translateX(var(--origin,0%)) scaleX(var(--zoom,1));opacity:.9;pointer-events:none}
 #strip[hidden]{display:none}
 .shade{position:absolute;top:0;bottom:0;background:rgba(10,11,14,.72);pointer-events:none}
 #shL{left:0;border-radius:7px 0 0 7px}#shR{right:0;border-radius:0 7px 7px 0}
@@ -2073,6 +2272,15 @@ label.chk{display:flex;align-items:center;gap:5px;color:var(--dim);cursor:pointe
 .foldercard::before{content:"";position:absolute;top:14px;left:11px;width:13px;height:10px;box-shadow:inset 0 0 0 1.5px currentColor;border-radius:2px;color:var(--dim)}
 .foldercard::after{content:"";position:absolute;top:12px;left:11px;width:7px;height:3px;background:var(--dim);border-radius:2px 2px 0 0}
 .foldercard.archive::before{color:var(--accent)}.foldercard.archive::after{background:var(--accent)}
+.foldergrid{gap:6px;padding:6px 0 3px}
+.foldercard{display:flex;align-items:center;gap:10px;min-width:0;max-width:min(230px,75vw);padding:8px 10px 8px 33px}
+.foldercard .foldermeta{margin:0;font-size:12px;font-variant-numeric:tabular-nums}
+.foldercard::before{top:calc(50% - 4px)}.foldercard::after{top:calc(50% - 6px)}
+.folderadd[aria-pressed=true],.foldertop .drop-target,.foldergrid .drop-target{background:var(--panel3);color:var(--text);border-color:var(--accent)}
+.drop-target{box-shadow:inset 0 0 0 1px var(--accent)}
+#selBar{flex-wrap:wrap;gap:6px}#moveFolder,#moveForm{min-width:0;width:100%}#moveForm{grid-template-columns:minmax(0,1fr)}
+.card:focus-within .sel{opacity:1}
+@media(hover:none){.card .sel{opacity:1}}
 .day{margin:18px 0 7px;letter-spacing:0;text-transform:none;font-size:14px;color:var(--text)}.day span{color:var(--dim);font-size:12px}
 .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.card:focus-within .sel,.sel:focus-visible{opacity:1}
 .top .ttl{font-size:15px}.queue-pos{color:var(--dim);font-size:12px}.side{gap:10px}
@@ -2101,6 +2309,13 @@ dialog::backdrop{background:#0009}dialog form{display:grid;gap:12px}dialog h2{fo
 </style></head><body>
 
 <div id="toasts" aria-live="polite"></div>
+<div id="jobs" hidden>
+  <details id="jobDetails">
+    <summary title="View export queue"><span id="jobTitle"></span><span id="jobTime"></span></summary>
+    <div id="jobList"></div>
+  </details>
+  <progress id="jobMeter" max="100" aria-label="Current export"></progress>
+</div>
 <div class="busy" id="busy" role="status" hidden>
   <div class="spin"></div><div id="busyText">Working…</div>
   <progress id="exportMeter" max="100" aria-label="Export progress" hidden></progress>
@@ -2113,12 +2328,17 @@ dialog::backdrop{background:#0009}dialog form{display:grid;gap:12px}dialog h2{fo
   <div class="row"><button id="folderCancel" type="button">Cancel</button><button id="folderSubmit" class="primary">Create folder</button></div>
 </form></dialog>
 
+<dialog id="moveDialog" aria-labelledby="moveHeading"><form id="moveForm">
+  <h2 id="moveHeading">Move clips</h2>
+  <label for="moveFolder">Destination folder</label><select id="moveFolder"></select>
+  <div class="row"><button id="moveCancel" type="button">Cancel</button><button id="moveSubmit" class="primary">Move</button></div>
+</form></dialog>
 <section class="view" id="library">
   <div class="top">
     <span class="mark" aria-hidden="true"></span><h1>Clip library</h1><span class="count" id="count"></span><span class="sp"></span>
     <input id="search" type="search" aria-label="Search clips" placeholder="Search clips or folders…" spellcheck="false">
     <span id="selBar" hidden><span id="selCount"></span><button id="selClear">Clear</button>
-      <button class="danger" id="selDel">Delete</button></span>
+      <button id="selMove">Move…</button><button class="danger" id="selDel">Delete</button></span>
     <button id="refresh" aria-label="Refresh library" title="Refresh library">↻</button>
   </div>
   <div class="folders" id="folders"></div>
@@ -2139,10 +2359,12 @@ dialog::backdrop{background:#0009}dialog form{display:grid;gap:12px}dialog h2{fo
       <div id="grip" title="Drag to resize the video. Double-click to fit."><span></span></div>
       <div class="tl">
         <div class="tlrow"><div class="tlsp"></div>
-          <div id="track"><img id="strip" alt="" hidden><div class="shade" id="shL"></div><div class="shade" id="shR"></div>
+          <div id="track" title="Scroll to zoom around the pointer"><div class="stripClip"><img id="strip" alt="" hidden></div><div class="shade" id="shL"></div><div class="shade" id="shR"></div>
           <div id="selbox"></div><div class="handle" id="hA" title="Drag to set start"></div><div class="handle" id="hB" title="Drag to set end"></div>
           <div id="ph"></div><div id="hov"></div></div></div>
         <div id="lanes"></div>
+        <div id="zoomTools" hidden><input id="zoomPan" type="range" min="0" max="10000" value="0" aria-label="Pan timeline">
+          <button id="zoomReset" title="Reset timeline zoom">Fit</button></div>
       </div>
       <div class="transport">
         <button class="primary" id="play" title="Play / pause (Space)">▶</button>
@@ -2315,16 +2537,18 @@ function childFolders() {
   });
 }
 function renderFolders() {
-  const bar = $('#folders'); bar.className = 'folderbar'; bar.innerHTML = '';
+  const bar = $('#folders'), scroll = bar.querySelector('.foldergrid')?.scrollLeft || 0;
+  bar.className = 'folderbar'; bar.innerHTML = '';
   const parts = browse ? browse.split('/') : [];
   const top = el('div', 'foldertop');
   const trail = el('div', 'breadcrumbs');
   const add = (label, value, current) => {
     const b = el('button', 'crumb' + (current ? ' current' : ''), label);
-    b.onclick = () => openFolder(value);
+    b.onclick = () => openFolder(value, !value);
+    if (value && !isOriginal(value)) allowDrop(b, value);
     trail.append(b);
   };
-  add(allMode ? 'All clips' : 'Library root', '', !browse);
+  add('All clips', '', allMode);
   let path = '';
   for (const part of parts) {
     path = path ? path + '/' + part : part;
@@ -2332,28 +2556,46 @@ function renderFolders() {
   }
   const addFolder = el('button', 'folderadd', '+ Folder');
   addFolder.title = 'Create game folder'; addFolder.onclick = () => showFolderForm(false);
-  const all = el('button', 'folderadd', allMode ? 'Root only' : 'View all');
-  all.onclick = () => openFolder('', !allMode);
-  top.append(trail, all, addFolder); bar.append(top);
+  const root = el('button', 'folderadd'); root.id = 'unassigned';
+  root.title = 'Recordings in the library root · Drop clips here to unassign';
+  root.setAttribute('aria-pressed',String(!allMode && !browse));
+  root.onclick = () => openFolder(''); allowDrop(root, '');
+  top.append(trail, root, addFolder); bar.append(top);
   const grid = el('div', 'foldergrid');
   const counts = new Map(), prefix = scopePrefix();
+  let unassigned = 0;
   for (const clip of info.clips) {
+    if (!clip.name.includes('/')) { unassigned++; continue; }
     if (!clip.name.startsWith(prefix)) continue;
     const tail = clip.name.slice(prefix.length), split = tail.indexOf('/');
     if (split < 0) continue;
     const child = tail.slice(0, split);
     counts.set(child, (counts.get(child) || 0) + 1);
   }
+  root.textContent = 'Unassigned · ' + unassigned;
   for (const folder of childFolders()) {
     const value = browse ? browse + '/' + folder : folder;
     const card = el('button', 'foldercard' + (isOriginal(value) ? ' archive' : ''));
     card.title = value; card.onclick = () => openFolder(value);
-    card.append(el('span', 'foldername', folder), el('span', 'foldermeta', clipCount(counts.get(folder) || 0)));
+    if (!isOriginal(value)) allowDrop(card, value);
+    const count = counts.get(folder) || 0;
+    card.setAttribute('aria-label', value + ', ' + clipCount(count));
+    card.append(el('span', 'foldername', folder), el('span', 'foldermeta', String(count)));
     grid.append(card);
   }
-  if (grid.childElementCount) bar.append(grid);
+  if (grid.childElementCount) {
+    bar.append(grid); grid.scrollLeft = scroll;
+    grid.onwheel = ev => {
+      if (ev.ctrlKey || ev.shiftKey || ev.deltaX || !ev.deltaY) return;
+      const before = grid.scrollLeft;
+      grid.scrollLeft += ev.deltaY * (ev.deltaMode === 1 ? 18 : 1);
+      if (before !== grid.scrollLeft) ev.preventDefault();
+    };
+  }
+  trail.scrollLeft = trail.scrollWidth;
 }
 function openFolder(path, all = false) {
+  $('#folders').replaceChildren();
   browse = path; allMode = all; query = ''; $('#search').value = ''; clearPicks(); render();
   $('#grid').parentNode.scrollTop = 0;
 }
@@ -2383,6 +2625,7 @@ $('#folderDialog').oncancel = ev => { if ($('#folderSubmit').disabled) ev.preven
 $('#newDest').onclick = () => showFolderForm(true);
 function visible() {
   const q = query.trim().toLowerCase();
+  if (!allMode && !browse) return directClips().filter(c => !q || c.name.toLowerCase().includes(q));
   if (q) {
     const prefix = scopePrefix();
     return info.clips.filter(c => c.name.startsWith(prefix) && (isOriginal(browse) || !isOriginal(c.name)) && c.name.toLowerCase().includes(q));
@@ -2390,8 +2633,8 @@ function visible() {
   return allMode ? info.clips.filter(c => !isOriginal(c.name)) : directClips();
 }
 function navigationClips() {
-  if (navList.length) return navList;
-  const list = visible();
+  if (navList.length) return navList.filter(c => !isPending(c.name));
+  const list = visible().filter(c => !isPending(c.name));
   if (current && list.some(c => c.name === current.name)) return list;
   return current && isOriginal(current.name) ? directClips() : list;
 }
@@ -2434,7 +2677,9 @@ async function loadClips(force) {
   if (current) { const c = info.clips.find(x => x.name === current.name); if (c) { current = c; drawInfo(); updateOrganizer(); } }
   const sig = JSON.stringify([info.folders, info.clips.map(c => [c.name, c.size, c.mtime, c.duration])]);
   if (sig === lastSig && !force) return;
-  lastSig = sig; render();
+  lastSig = sig;
+  if (current) updateNavButtons();
+  else render();
 }
 // ---------- multi-select ----------
 const picked = new Set();
@@ -2447,13 +2692,61 @@ function clearPicks() { picked.clear(); document.querySelectorAll('.card.picked'
 let selArm = null;
 function disarmSel() { clearTimeout(selArm); selArm = null; $('#selDel').classList.remove('armed'); $('#selDel').textContent = 'Delete'; }
 function updateSel() {
-  for (const n of [...picked]) if (!info.clips.some(c => c.name === n)) picked.delete(n);
+  $('#selMove').hidden = isOriginal(browse);
   $('#library').classList.toggle('selecting', picked.size > 0);
   $('#selBar').hidden = !picked.size;
   $('#selCount').textContent = picked.size + ' selected';
   disarmSel();
 }
 $('#selClear').onclick = clearPicks;
+let moveNames = [], dragging = null;
+function allowDrop(button, folder) {
+  button.ondragover = ev => {
+    if (!dragging || !dragging.some(n => parentFolder(n) !== folder)) return;
+    ev.preventDefault(); ev.dataTransfer.dropEffect = 'move'; button.classList.add('drop-target');
+  };
+  button.ondragleave = ev => { if (!button.contains(ev.relatedTarget)) button.classList.remove('drop-target'); };
+  button.ondrop = ev => {
+    ev.preventDefault(); button.classList.remove('drop-target');
+    if (dragging) moveClips(dragging, folder);
+    dragging = null;
+  };
+}
+async function moveClips(names, folder) {
+  const batch = names.filter(n => parentFolder(n) !== folder);
+  if (!batch.length || isBusy()) return;
+  if (batch.some(isPending)) return toast('Move unavailable', 'Wait for queued edits to finish.', 'bad');
+  busy('Moving ' + clipCount(batch.length) + '…');
+  try {
+    const r = await api('/api/move-many', {names:batch, folder});
+    for (const moved of r.moved) {
+      picked.delete(moved.from);
+      delete localTrims[moved.from]; delete localMixes[moved.from];
+    }
+    for (const failure of r.failed) picked.add(failure.name);
+    await loadClips(true);
+    toast('Moved ' + clipCount(r.moved.length) + ' to ' + folderLabel(folder),
+          r.failed.length ? r.failed.length + ' failed · ' + r.failed[0].error : '', r.failed.length ? 'bad' : 'ok');
+  } catch (e) { toast('Move failed', e.message, 'bad'); }
+  finally { busy(''); }
+}
+function showMove(names) {
+  moveNames = names;
+  const select = $('#moveFolder'); select.replaceChildren();
+  const sources = new Set(names.map(parentFolder));
+  for (const folder of ['', ...(info.folders || [])]) {
+    if (isOriginal(folder) || (sources.size === 1 && sources.has(folder))) continue;
+    select.add(new Option(folderLabel(folder), folder));
+  }
+  if (!select.length) return toast('No other folders', 'Create a game folder first.');
+  $('#moveHeading').textContent = 'Move ' + clipCount(names.length);
+  $('#moveDialog').showModal();
+}
+$('#selMove').onclick = () => showMove([...picked]);
+$('#moveCancel').onclick = () => $('#moveDialog').close();
+$('#moveForm').onsubmit = ev => {
+  ev.preventDefault(); $('#moveDialog').close(); moveClips(moveNames, $('#moveFolder').value);
+};
 $('#selDel').onclick = async () => {
   const b = $('#selDel'), n = picked.size; if (!n) return;
   if (!selArm) { b.classList.add('armed'); b.textContent = 'Delete ' + n + (n === 1 ? ' clip?' : ' clips?');
@@ -2472,6 +2765,10 @@ function render() {
   renderFolders();
   const g = $('#grid'), sc = g.parentNode.scrollTop; g.innerHTML = '';
   const list = visible();
+  if (picked.size) {
+    const present = new Set(list.filter(c => !isPending(c.name)).map(c => c.name));
+    for (const n of picked) if (!present.has(n)) picked.delete(n);
+  }
   if (!list.length) {
     const e = el('div', 'empty');
     e.append(el('strong', '', query ? 'No matching clips' : allMode ? 'No clips in the library yet' : 'This folder is empty'));
@@ -2486,6 +2783,18 @@ function render() {
       const card = el('div', 'card' + (newNames.has(c.name) ? ' new' : ''));
       card.tabIndex = 0; card.setAttribute('role','group'); card.setAttribute('aria-label', c.name);
       const th = thumbEl(c, 'thumb');
+      if (!isOriginal(c.name)) {
+        card.draggable = true;
+        const img = th.querySelector('img'); if (img) img.draggable = false;
+        card.ondragstart = ev => {
+          if (renaming || isBusy()) return ev.preventDefault();
+          dragging = picked.has(c.name) ? [...picked] : [c.name];
+          ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('application/x-clip-library', 'move');
+        };
+        card.ondragend = () => {
+          dragging = null; document.querySelectorAll('.drop-target').forEach(b => b.classList.remove('drop-target'));
+        };
+      }
       if (picked.has(c.name)) card.classList.add('picked');
       const box = el('button', 'sel'); box.title = 'Select ' + baseName(c.name); box.setAttribute('aria-label',box.title); box.setAttribute('aria-pressed',String(picked.has(c.name)));
       box.onclick = ev => { ev.stopPropagation(); togglePick(c.name, card); };
@@ -2496,6 +2805,15 @@ function render() {
       const meta = el('div', 'meta'); const n = el('div', 'name', baseName(c.name)); n.title = c.name;
       meta.append(n, el('div', 'sub', (allMode || query ? folderLabel(parentFolder(c.name)) + '  ·  ' : '') + clock(c.mtime)));
       card.append(th, meta);
+      if (isPending(c.name)) {
+        card.classList.add('pending');
+        card.setAttribute('aria-disabled', 'true');
+        card.draggable = false;
+        box.remove();
+        meta.lastChild.textContent = 'Export in progress';
+        cards.append(card);
+        continue;
+      }
       card.onclick = () => { if (renaming) return; if (picked.size) togglePick(c.name, card); else openClip(c.name); };
       card.onkeydown = ev => { if (ev.target === card && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); ev.stopPropagation(); card.click(); } };
       card.oncontextmenu = ev => showMenu(ev, c, n);
@@ -2520,6 +2838,7 @@ function showMenu(ev, c, nameEl) {
   const item = (label, fn, cls) => { const b = el('button', cls || '', label);
     b.onclick = e => { e.stopPropagation(); fn(b); }; m.append(b); return b; };
   item('Open', () => { hideMenu(); openClip(c.name); });
+  if (!isOriginal(c.name)) item('Move to…', () => { hideMenu(); showMove(picked.has(c.name) ? [...picked] : [c.name]); });
   item('Rename', () => { hideMenu(); startRename(c, nameEl); });
   if (info.windows) item('Copy for Discord', () => { hideMenu(); copyClip(c.name); });
   item('Show in folder', () => { hideMenu(); api('/api/reveal', {name: c.name}).catch(e => toast('Error', e.message, 'bad')); });
@@ -2577,12 +2896,14 @@ async function deleteClip(name) {
 // ---------------- Editor ----------------
 function openClip(name, keep, preferredFolder) {
   if (isBusy()) return;
-  flushTrim(); flushMix(); ensureCtx();
+  if (isPending(name)) { toast('Export in progress', name); return; }
+  flushTrim(); flushMix();
   const c = info.clips.find(x => x.name === name); if (!c) return;
   if (!navList.length || !navList.some(x => x.name === name)) {
     const list = visible();
     navList = list.some(x => x.name === name) ? [...list] : (isOriginal(name) ? [...directClips()] : [...list]);
   }
+  cancelScrub(); retriedPlayback = false;
   editorEpoch++; current = c; dur = 0; sel = {a: 0, b: 0}; restore = keep && keep.b > keep.a ? keep : null;
   modeOverride = null; folderSig = null;
   const sourceFolder = parentFolder(name);
@@ -2597,10 +2918,11 @@ function openClip(name, keep, preferredFolder) {
     strip.src = '/strip/' + enc(c.name) + '?m=' + c.mtime; }
   video.src = '/video/' + enc(c.name) + '?m=' + c.mtime; video.load();
   resetMixer(c);
-  if (info.ffmpeg) loadPackets(c, editorEpoch); else pk = null;
+  pk = null;
+  if (info.ffmpeg) loadTrackInfo(c, editorEpoch);
   draw(); drawInfo(); updateNavButtons();
 }
-function unloadVideo() { video.pause(); video.removeAttribute('src'); video.load(); unloadTracks(); }
+function unloadVideo() { cancelScrub(); video.pause(); video.removeAttribute('src'); video.load(); unloadTracks(); }
 function closeEditor() { if (isBusy()) return; editorEpoch++; flushTrim(); flushMix(); if (updateOffered) { location.reload(); return; } if (isFs()) exitFs(); unloadVideo(); current = null; navList = []; $('#editor').hidden = true; $('#library').hidden = false; loadClips(true); }
 $('#back').onclick = closeEditor;
 $('#prevClip').onclick = () => navigateClip(-1);
@@ -2609,7 +2931,12 @@ $('#nextClip').onclick = () => navigateClip(1);
 video.addEventListener('loadedmetadata', () => {
   if (!current || !video.getAttribute('src') || isBusy()) return;
   dur = video.duration || 0; sel = {a: 0, b: dur};
-  if (restore) { sel = {a: Math.min(restore.a, dur), b: Math.min(restore.b, dur)}; video.currentTime = Math.min(restore.t, dur); restore = null; }
+  if (restore) {
+    sel = {a: Math.min(restore.a, dur), b: Math.min(restore.b, dur)};
+    video.currentTime = Math.min(restore.t, dur);
+    if (restore.resume) video.play().catch(() => {});
+    restore = null;
+  }
   else {
     const t = current && (current.name in localTrims ? localTrims[current.name] : current.trim);
     if (t && t[0] < t[1] && t[0] < dur) { sel = {a: t[0], b: Math.min(t[1], dur)}; video.currentTime = sel.a; }
@@ -2617,8 +2944,26 @@ video.addEventListener('loadedmetadata', () => {
   }
   draw(); drawInfo();
 });
-video.addEventListener('error', () => { if (current && video.getAttribute('src'))
-  toast('Can\'t play this clip here', 'MKV files may not preview. Set OBS to record MP4 / Hybrid MP4.', 'bad'); });
+let retriedPlayback = false;
+video.addEventListener('error', () => {
+  if (!current || !video.getAttribute('src') || !video.error) return;
+  const {code, message} = video.error;
+  if (code === 1) return;
+  const name = current.name;
+  const keep = restore || {a:sel.a, b:sel.b, t:scrubTarget ?? video.currentTime, resume:false};
+  cancelScrub();
+  if (dur && !retriedPlayback && (code === 2 || code === 3)) {
+    retriedPlayback = true;
+    restore = keep;
+    video.src = '/video/' + enc(name) + '?retry=' + Date.now();
+    video.load();
+    toast('Reloading preview', 'Playback paused at ' + tfmt(keep.t));
+    return;
+  }
+  const title = ({2:'Video connection interrupted', 3:'Video decoder stopped', 4:'Cannot open video'})[code];
+  toast(title || 'Playback failed', message || 'Media error ' + code, 'bad',
+    {label:'Retry', fn:() => { if (current?.name === name) openClip(name, keep, destination); }}, 12000);
+});
 video.addEventListener('play', () => $('#play').textContent = '❚❚');
 video.addEventListener('pause', () => $('#play').textContent = '▶');
 video.addEventListener('click', () => { if (!video.controls) togglePlay(); });
@@ -2651,14 +2996,47 @@ $('#fs').onclick = toggleFs;
   grip.addEventListener('dblclick', () => { apply(0); try { localStorage.removeItem('cl_video_h'); } catch (e) {} });
 })();
 
-const pct = t => dur ? (t / dur * 100) + '%' : '0%';
-function draw() {
-  $('#hA').style.left = pct(sel.a); $('#hB').style.left = pct(sel.b);
-  $('#shL').style.width = pct(sel.a); $('#shR').style.left = pct(sel.b);
-  $('#selbox').style.left = pct(sel.a); $('#selbox').style.width = dur ? ((sel.b - sel.a) / dur * 100) + '%' : '0';
+let zoom = 1, origin = 0;
+const position = t => dur ? (t / dur - origin) * zoom : 0;
+const clamp01 = n => Math.max(0, Math.min(1, n));
+const pct = t => (100 * clamp01(position(t))) + '%';
+function setViewport(scale, start) {
+  zoom = scale; origin = Math.max(0, Math.min(1 - 1 / zoom, start));
+  const tl = $('.tl');
+  tl.style.setProperty('--origin', -100 * origin * zoom + '%');
+  tl.style.setProperty('--zoom', zoom);
+  tl.style.setProperty('--pan', (zoom > 1 ? 100 * origin / (1 - 1 / zoom) : 0) + '%');
+  tl.style.setProperty('--span', 100 * zoom + '%');
+  $('#zoomTools').hidden = zoom === 1;
+  $('#zoomReset').textContent = zoom.toFixed(1) + '× · Fit';
+  $('#zoomPan').value = zoom > 1 ? 10000 * origin / (1 - 1 / zoom) : 0;
+  $('#hov').style.display = 'none';
+  drawTimeline();
+}
+$('#zoomReset').onclick = () => setViewport(1, 0);
+$('#zoomPan').oninput = e => setViewport(zoom, e.target.value / 10000 * (1 - 1 / zoom));
+$('.tl').addEventListener('wheel', e => {
+  if (!dur || drag || e.ctrlKey || !e.target.closest('#track,.lane') || !e.deltaY) return;
+  const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 300 : 1);
+  if (zoom === 1 && delta > 0) return;
+  e.preventDefault();
+  const anchor = pointerFraction(e.clientX);
+  const next = Math.min(32, Math.max(1, zoom * Math.exp(-delta * .002)));
+  setViewport(next, origin + anchor * (1 / zoom - 1 / next));
+}, {passive:false});
+function drawTimeline() {
+  const a = position(sel.a), b = position(sel.b);
+  $('#hA').hidden = a < -1e-8; $('#hB').hidden = b > 1 + 1e-8;
+  $('#hA').style.left = $('#shL').style.width = $('#selbox').style.left = pct(sel.a);
+  $('#hB').style.left = $('#shR').style.left = pct(sel.b);
+  $('#selbox').style.width = (clamp01(b) - clamp01(a)) * 100 + '%';
   drawLanes();
+}
+function draw() {
+  drawTimeline();
   if (!current) return;
   const len = Math.max(0, sel.b - sel.a), full = isFull() && mixDefault();
+  if (!full && info.ffmpeg && !pk && packetEpoch !== editorEpoch) loadPackets(current, editorEpoch);
   const exact = full ? current.size : exactTrimSize(isFull() ? 0 : sel.a, isFull() ? dur : sel.b);
   const est = exact != null ? exact : (dur ? current.size * len / dur : 0), over = est > LIMIT();
   const S = $('#stats'); S.innerHTML = '';
@@ -2672,18 +3050,27 @@ function draw() {
 }
 const isFull = () => !dur || (sel.a < 0.05 && sel.b > dur - 0.05);
 // Exact trimmed size: the same packets ffmpeg will copy, summed live as the handles move.
-let pk = null;
+let pk = null, packetEpoch = -1;
 function lowerBound(arr, x) { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] < x) lo = m + 1; else hi = m; } return lo; }
 function prefix(arr) { const p = new Float64Array(arr.length + 1); for (let i = 0; i < arr.length; i++) p[i + 1] = p[i] + arr[i]; return p; }
+async function loadTrackInfo(c, epoch) {
+  try {
+    const r = await api('/tracks/' + enc(c.name) + '?m=' + c.mtime);
+    if (editorEpoch !== epoch || current?.name !== c.name) return;
+    setupTracks(c, r.tracks);
+    draw();
+  } catch (e) {
+    if (epoch === editorEpoch) toast('Audio controls unavailable', e.message, 'bad');
+  }
+}
 async function loadPackets(c, epoch) {
-  pk = null;
+  packetEpoch = epoch;
   try {
     const r = await api('/packets/' + enc(c.name) + '?m=' + c.mtime);
     if (editorEpoch !== epoch || !current || current.name !== c.name || !r.vt.length) return;
     pk = {name: c.name, vt: r.vt, vk: r.vk, at: r.at, vp: prefix(r.vs), ap: prefix(r.as)};
-    setupTracks(c, r.tracks || []);
     draw();
-  } catch (e) { if (editorEpoch === epoch) $('#lanes').innerHTML = ''; }
+  } catch (e) { /* Keep the duration-based size estimate. */ }
 }
 function exactTrimSize(a, b) {
   if (!pk || !current || pk.name !== current.name) return null;
@@ -2706,17 +3093,28 @@ function drawInfo() {
    folderLabel(parentFolder(current.name)), dfmt(current.duration || dur), video.videoWidth ? video.videoWidth + '×' + video.videoHeight : '', mb(current.size)]
     .filter(Boolean).forEach(t => M.append(el('span', '', t)));
 }
-(function tick() {
+let tickId = 0;
+function requestTick() { if (!tickId) tickId = requestAnimationFrame(tick); }
+function drawHead() {
+  const t = scrubTarget ?? (video.currentTime || 0), pos = position(t);
+  const left = pos < 0 || pos > 1 ? '-20px' : pct(t);
+  $('#ph').hidden = pos < 0 || pos > 1;
+  $('#ph').style.left = left;
+  document.querySelectorAll('#lanes .lph').forEach(e => e.style.left = left);
+}
+function tick() {
+  tickId = 0;
   if (current && dur) {
-    if ($('#loop').checked && !video.paused && loopFrom < sel.b - 0.05 && video.currentTime >= sel.b - 0.03) video.currentTime = sel.a;
-    $('#ph').style.left = pct(video.currentTime);
-    const lp = pct(video.currentTime); document.querySelectorAll('#lanes .lph').forEach(e => e.style.left = lp);
+    if ($('#loop').checked && !video.paused && !video.seeking && scrubTarget === null &&
+        loopFrom < sel.b - 0.05 && video.currentTime >= sel.b - 0.03) video.currentTime = sel.a;
+    drawHead();
     if (performance.now() - lastSync > 250) { lastSync = performance.now(); syncTracks(false); }
-    const t = $('#time'), time = tfmt(video.currentTime) + ' / ' + tfmt(dur);
+    const t = $('#time'), time = tfmt(scrubTarget ?? video.currentTime) + ' / ' + tfmt(dur);
     if (t.textContent !== time) t.textContent = time;
   }
-  requestAnimationFrame(tick);
-})();
+  if (current && !video.paused && !video.seeking && !video.error) requestTick();
+}
+['play','pause','seeking','seeked','loadedmetadata','timeupdate'].forEach(event => video.addEventListener(event, requestTick));
 
 // ---------------- Audio mixer ----------------
 // One track = the whole clip's audio. Several = OBS convention: track 1 is everything, 2+ are separate sources.
@@ -2772,10 +3170,10 @@ function connectTrack(p) {
 }
 function unloadTracks() {
   tracksReady = false;
-  pool.forEach(p => { p.el.pause(); p.k = -1; if (p.el.getAttribute('src')) { p.el.removeAttribute('src'); p.el.load(); } });
+  pool.forEach(p => { p.el.oncanplay = p.el.onerror = null; p.el.pause(); p.k = -1; if (p.el.getAttribute('src')) { p.el.removeAttribute('src'); p.el.load(); } });
 }
 function resetMixer(c) {
-  unloadTracks(); tracks = [];
+  unloadTracks(); tracks = []; setViewport(1, 0);
   const saved = c.name in localMixes ? localMixes[c.name] : c.mix;
   mix = saved ? {vols: [...saved.vols], mutes: [...saved.mutes]} : {vols: [], mutes: []};
   $('#lanes').innerHTML = ''; $('.tl').style.setProperty('--lw', '0px'); applyMix();
@@ -2784,28 +3182,48 @@ function setupTracks(c, list) {
   tracks = list;
   for (let k = 0; k < tracks.length; k++) { if (mix.vols[k] == null) mix.vols[k] = 1; if (mix.mutes[k] == null) mix.mutes[k] = false; }
   renderMixer();
-  if (tracks.length >= 2) {
+  applyMix();
+}
+function loadStems(c) {
+  if (tracks.length >= 2 && !pool.some(p => p.k >= 0)) {
+    const epoch = editorEpoch;
     const want = editable(); let ready = 0;
     want.forEach((k, i) => {
       if (!pool[i]) { const el = new Audio(); el.preload = 'auto'; el.muted = true; pool[i] = {el, gain: null, k: -1}; connectTrack(pool[i]); }
       const p = pool[i]; p.k = k;
-      p.el.oncanplay = () => { if (p.k !== k || !current || current.name !== c.name) return;
+      p.el.oncanplay = () => { if (epoch !== editorEpoch || p.k !== k || !current || current.name !== c.name) return;
         p.el.oncanplay = null; if (++ready === want.length) { tracksReady = true; syncTracks(true); applyMix(); } };
+      p.el.onerror = () => {
+        if (epoch !== editorEpoch || p.k !== k) return;
+        unloadTracks();
+        vGain.gain.value = allMuted() ? 0 : 1;
+        toast('Audio preview unavailable', 'Playing the original mix.', 'bad');
+      };
       p.el.src = '/audio/' + enc(c.name) + '?k=' + k + '&m=' + c.mtime; p.el.load();
     });
   }
-  applyMix();
 }
 function applyMix() {
-  if (!actx || !vGain) return;
   const n = tracks.length;
+  const volume = n === 1 ? (mix.mutes[0] ? 0 : (mix.vols[0] ?? 1)) : 1;
+  if (!actx && volume <= 1 && (n <= 1 || mixDefault())) {
+    video.volume = volume;
+    return;
+  }
+  if (!actx) ensureCtx();
+  if (!actx || !vGain) return;
+  video.volume = 1;
   if (n <= 1) { vGain.gain.value = n === 0 ? 1 : (mix.mutes[0] ? 0 : (mix.vols[0] ?? 1)); pool.forEach(p => p.gain && (p.gain.gain.value = 0)); return; }
-  const separate = tracksReady && !mixDefault();
-  vGain.gain.value = separate ? 0 : 1;                     // as recorded: play track 1 untouched
+  const custom = !mixDefault() && !allMuted();
+  if (custom && current) loadStems(current);
+  const separate = tracksReady && custom;
+  if (!custom) pool.forEach(p => p.el.pause());
+  else if (separate && !video.paused && pool.some(p => p.k >= 0 && p.el.paused)) syncTracks(true);
+  vGain.gain.value = separate || allMuted() ? 0 : 1;                     // as recorded: play track 1 untouched
   pool.forEach(p => { if (!p.gain) return; p.gain.gain.value = separate && p.k > 0 ? (mix.mutes[p.k] ? 0 : (mix.vols[p.k] ?? 1)) : 0; });
 }
 function syncTracks(force) {
-  if (!tracksReady) return;
+  if (!tracksReady || mixDefault() || allMuted()) return;
   for (const p of pool) {
     if (p.k < 0 || !p.el.getAttribute('src')) continue;
     if (force || Math.abs(p.el.currentTime - video.currentTime) > 0.12) { try { p.el.currentTime = video.currentTime; } catch (e) {} }
@@ -2835,8 +3253,8 @@ function renderMixer() {
     const lane = el('div', 'lane' + (muted ? ' muted' : '')), wv = el('div', 'wv');
     lane.style.setProperty('--tc', color);
     lane.append(wv, el('div', 'lsh l'), el('div', 'lsh r'), el('div', 'lph'));
-    const img = new Image(), src = '/wave/' + enc(current.name) + '?k=' + k + '&m=' + current.mtime;
-    img.onload = () => { wv.style.webkitMaskImage = wv.style.maskImage = 'url("' + src + '")'; wv.classList.add('ready'); };
+    const epoch = editorEpoch, img = new Image(), src = '/wave/' + enc(current.name) + '?k=' + k + '&m=' + current.mtime;
+    img.onload = () => { if (epoch !== editorEpoch || !wv.isConnected) return; wv.style.webkitMaskImage = wv.style.maskImage = 'url("' + src + '")'; wv.classList.add('ready'); };
     img.src = src;
     const setVol = v => { mix.vols[k] = v; val.textContent = Math.round(v * 100) + '%'; wv.style.transform = 'scaleY(' + Math.min(1.6, Math.max(0.04, v)) + ')'; mixChanged(); };
     wv.style.transform = 'scaleY(' + Math.min(1.6, Math.max(0.04, vol)) + ')';
@@ -2844,7 +3262,12 @@ function renderMixer() {
     range.ondblclick = () => { range.value = 100; range.oninput(); };
     spk.onclick = () => { mix.mutes[k] = !mix.mutes[k]; const m = mix.mutes[k];
       row.classList.toggle('muted', m); lane.classList.toggle('muted', m); spk.innerHTML = m ? SPK_OFF : SPK_ON; spk.title = m ? 'Unmute' : 'Mute'; mixChanged(); };
-    lane.onpointerdown = ev => { if (!dur) return; const r = lane.getBoundingClientRect(); video.currentTime = Math.min(dur, Math.max(0, (ev.clientX - r.left) / r.width * dur)); };
+    lane.onpointerdown = ev => {
+      if (!dur || ev.button !== 0 || drag) return;
+      beginScrub(true);
+      scrubTo(timeAt(ev.clientX));
+      scheduleSeek();
+    };
     row.append(lab, lane); L.append(row);
   });
   // same width for every panel: as wide as the longest name (capped)
@@ -2852,14 +3275,21 @@ function renderMixer() {
   const w = Math.max(0, ...[...L.querySelectorAll('.tn')].map(n => n.scrollWidth));
   if (w) L.style.setProperty('--nw', Math.min(140, Math.ceil(w) + 2) + 'px');
   const first = L.querySelector('.tlab');
-  $('.tl').style.setProperty('--lw', first ? first.offsetWidth + 'px' : '0px');
+  alignLabels.disconnect();
+  if (first) alignLabels.observe(first);
+  alignTimeline();
   drawLanes();
 }
+function alignTimeline() {
+  const first = $('#lanes .tlab');
+  $('.tl').style.setProperty('--lw', first ? first.getBoundingClientRect().width + 'px' : '0px');
+}
+const alignLabels = new ResizeObserver(alignTimeline);
 function drawLanes() {
   document.querySelectorAll('#lanes .lane').forEach(l => {
     l.children[1].style.width = pct(sel.a); l.children[2].style.left = pct(sel.b);
-    l.children[3].style.left = pct(video.currentTime || 0);
   });
+  drawHead();
 }
 function mixChanged() {
   applyMix(); draw();
@@ -2873,40 +3303,102 @@ function flushMix() {
 }
 
 // timeline dragging
-function timeAt(x) { const r = track.getBoundingClientRect(); return Math.min(dur, Math.max(0, (x - r.left) / r.width * dur)); }
-let drag = null;
+function pointerFraction(x) {
+  const r = track.getBoundingClientRect();
+  return clamp01((x - r.left - track.clientLeft) / Math.max(1, track.clientWidth));
+}
+function timeAt(x) { return dur * clamp01(origin + pointerFraction(x) / zoom); }
+let drag = null, scrubTarget = null, resumeScrub = false, seekTimer = null;
+function cancelScrub() {
+  clearTimeout(seekTimer);
+  seekTimer = null;
+  drag = null;
+  scrubTarget = null;
+  resumeScrub = false;
+  $('#hov').style.display = 'none';
+}
+function beginScrub(allowResume) {
+  clearTimeout(seekTimer);
+  seekTimer = null;
+  resumeScrub = allowResume && (resumeScrub || !video.paused);
+  scrubTarget = null;
+  if (!video.paused) video.pause();
+}
+function scrubTo(t) {
+  scrubTarget = t;
+  requestTick();
+}
+function scheduleSeek() {
+  clearTimeout(seekTimer);
+  seekTimer = setTimeout(() => {
+    seekTimer = null;
+    commitSeek();
+  }, 90);
+}
+function commitSeek() {
+  // Only the most recent destination matters. Wait for the decoder to finish
+  // the previous seek before issuing another, including across rapid clicks.
+  if (drag || seekTimer !== null || video.seeking || !current || video.error) return;
+  if (scrubTarget !== null) {
+    const target = scrubTarget;
+    scrubTarget = null;
+    video.currentTime = target;
+    if (video.seeking) return;
+  }
+  if (resumeScrub) {
+    resumeScrub = false;
+    video.play().catch(() => {});
+  }
+}
 track.addEventListener('pointerdown', ev => {
-  if (!dur) return; track.setPointerCapture(ev.pointerId);
-  if (ev.target.id === 'hA' || ev.target.id === 'hB') { drag = ev.target.id; video.pause(); }
-  else { drag = 'seek'; video.currentTime = timeAt(ev.clientX); }
+  if (!dur || !ev.isPrimary || ev.button !== 0) return;
+  track.setPointerCapture(ev.pointerId);
+  drag = ev.target.id === 'hA' || ev.target.id === 'hB' ? ev.target.id : 'seek';
+  beginScrub(drag === 'seek');
+  if (drag === 'seek') scrubTo(timeAt(ev.clientX));
   ev.preventDefault();
 });
 track.addEventListener('pointermove', ev => {
   if (!dur) return; const t = timeAt(ev.clientX), h = $('#hov');
   h.style.display = 'block'; h.textContent = tfmt(t);
-  const tw = track.clientWidth, hw = h.offsetWidth, x = dur ? t / dur * tw : 0;
+  const tw = track.clientWidth, hw = h.offsetWidth, x = position(t) * tw;
   h.style.left = Math.max(hw / 2, Math.min(tw - hw / 2, x)) + 'px';
   if (!drag) return;
-  if (drag === 'hA') { sel.a = Math.max(0, Math.min(t, sel.b - 0.3)); video.currentTime = sel.a; scheduleTrimSave(); }
-  else if (drag === 'hB') { sel.b = Math.min(dur, Math.max(t, sel.a + 0.3)); video.currentTime = sel.b; scheduleTrimSave(); }
-  else video.currentTime = t;
-  draw();
+  if (drag === 'hA') { sel.a = Math.max(0, Math.min(t, sel.b - 0.3)); scrubTo(sel.a); }
+  else if (drag === 'hB') { sel.b = Math.min(dur, Math.max(t, sel.a + 0.3)); scrubTo(sel.b); }
+  else { scrubTo(t); return; }
+  scheduleTrimSave();
+  drawTimeline();
 });
 track.addEventListener('pointerleave', () => { if (!drag) $('#hov').style.display = 'none'; });
-function endDrag() { if (drag === 'hA' || drag === 'hB') rememberTrim(); drag = null; }
+function endDrag() {
+  if (!drag) return;
+  if (drag !== 'seek') { rememberTrim(); draw(); }
+  drag = null;
+  $('#hov').style.display = 'none';
+  scheduleSeek();
+}
 track.addEventListener('pointerup', endDrag);
 track.addEventListener('pointercancel', endDrag);
 track.addEventListener('lostpointercapture', endDrag);
 window.addEventListener('mouseup', endDrag);
+window.addEventListener('blur', endDrag);
 
 function togglePlay() {
   if (!dur) return;
-  if (video.paused) video.play(); else video.pause();
+  if (seekTimer !== null || video.seeking || drag) {
+    resumeScrub = !(resumeScrub || !video.paused);
+    if (!video.paused) video.pause();
+  } else if (video.paused) video.play().catch(() => {}); else video.pause();
 }
 let loopFrom = 0;   // where playback last started; loop only kicks in if that was before the end handle
-video.addEventListener('play', () => { loopFrom = video.currentTime; ensureCtx(); syncTracks(true); });
-video.addEventListener('seeked', () => { loopFrom = video.currentTime; syncTracks(true); });
-video.addEventListener('seeking', () => syncTracks(true));
+video.addEventListener('play', () => { loopFrom = video.currentTime; if (!video.seeking) syncTracks(true); });
+video.addEventListener('seeked', () => {
+  loopFrom = video.currentTime;
+  commitSeek();
+  if (!drag && !video.seeking && seekTimer === null) syncTracks(true);
+});
+video.addEventListener('seeking', () => pool.forEach(p => p.el.pause()));
 video.addEventListener('pause', () => pool.forEach(p => { if (!p.el.paused) p.el.pause(); }));
 function setA() { if (!dur) return; sel.a = Math.max(0, Math.min(video.currentTime, sel.b - 0.3)); draw(); trimDirty = true; rememberTrim(); }
 function setB() { if (!dur) return; sel.b = Math.min(dur, Math.max(video.currentTime, sel.a + 0.3)); draw(); trimDirty = true; rememberTrim(); }
@@ -2991,6 +3483,64 @@ $('#moveMode').onclick = () => { modeOverride = 'move'; updateOrganizer(); };
 $('#editMode').onclick = () => { modeOverride = 'edit'; updateOrganizer(); };
 $('#setIn').onclick = setA; $('#setOut').onclick = setB;
 $('#resetTrim').onclick = () => { sel = {a:0, b:dur}; rememberTrim(); draw(); };
+const pendingExports = new Map();
+const pendingNames = new Set();
+const isPending = name => pendingNames.has(name);
+let queueRequest = 0, queueTimer;
+function displayQueue(active) {
+  const first = active[0];
+  $('#jobs').hidden = !first;
+  document.body.classList.toggle('exporting', !!first);
+  if (!first) { $('#jobDetails').open = false; return; }
+  $('#jobTitle').textContent = 'Exports (' + active.length + ') · ' + baseName(first.name);
+  $('#jobTime').textContent = first.status === 'queued' ? 'Queued' :
+    (first.percent || 0) + '%' + (first.eta == null ? '' : ' · ~' + tfmt(first.eta, 0) + ' left');
+  $('#jobMeter').value = first.percent || 0;
+  const list = $('#jobList');
+  const signature = JSON.stringify(active.map(j => [j.job, j.status, j.label]));
+  if (list.dataset.ids !== signature) {
+    list.dataset.ids = signature;
+    list.replaceChildren();
+    for (const job of active) {
+      const row = el('div', '', job.name);
+      row.append(el('span', '', job.status === 'queued' ? 'Waiting' : job.label || 'Preparing…'));
+      list.append(row);
+    }
+  }
+}
+async function syncQueue() {
+  clearTimeout(queueTimer);
+  const request = ++queueRequest;
+  try {
+    const {jobs} = await api('/api/queue');
+    if (request !== queueRequest) return;
+    const active = jobs.filter(j => j.status === 'queued' || j.status === 'running');
+    const finished = jobs.filter(j => pendingExports.has(j.job) && !active.includes(j));
+    const before = [...pendingExports.keys()].join(',');
+    pendingExports.clear();
+    pendingNames.clear();
+    for (const j of active) {
+      pendingExports.set(j.job, j.name);
+      pendingNames.add(j.name);
+    }
+    displayQueue(active);
+    for (const j of finished) {
+      const r = j.result;
+      if (j.status === 'error') {
+        toast('Export failed', j.name + ' · ' + j.error, 'bad', null, 15000);
+      } else {
+        if (!r.warning && !isOriginal(j.name)) {
+          delete localTrims[j.name]; delete localMixes[j.name];
+        }
+        toast('Clip saved', r.warning || r.name, r.warning ? 'warn' : 'ok',
+          {label:'Open', fn:async () => { await loadClips(true); openClip(r.name); }}, r.warning ? 15000 : 4500);
+      }
+    }
+    if (before !== [...pendingExports.keys()].join(',')) await loadClips(true);
+  } catch (e) { /* Retry while there is an active export. */ }
+  if (request === queueRequest && pendingExports.size) queueTimer = setTimeout(syncQueue, 650);
+}
+
 async function saveClip(exportOnly) {
   if (!current || isBusy() || (exportOnly ? $('#saveCopy') : $('#organize')).disabled) return;
   const name = current.name, mode = operationMode(), folder = destination, keepOriginal = isOriginal(name) || $('#keepOriginal').checked;
@@ -3003,7 +3553,19 @@ async function saveClip(exportOnly) {
   };
   try {
     await draftWrite;
-    if (exportOnly || mode === 'edit') body.job = monitorExport();
+    if (!exportOnly && mode === 'edit') {
+      const job = crypto.getRandomValues(new Uint32Array(4)).join('-');
+      await api('/api/queue', {...body, job, folder, mode, keepOriginal});
+      pendingExports.set(job, name);
+      pendingNames.add(name);
+      navList = navList.filter(c => !isPending(c.name));
+      busy('');
+      if (next && !isPending(next) && info.clips.some(c => c.name === next)) openClip(next, null, folder);
+      else closeEditor();
+      syncQueue();
+      return;
+    }
+    if (exportOnly) body.job = monitorExport();
     const r = exportOnly ? await api('/api/saveas', {...body, exportOnly:true}) :
       await api('/api/organize', {...body, folder, mode, keepOriginal});
     if (!r.cancelled) await loadClips(true);
@@ -3013,12 +3575,9 @@ async function saveClip(exportOnly) {
       if (!r.cancelled) toast('Copy exported', r.path, 'ok', {label:'Show', fn:() => api('/api/reveal-export', {}).catch(e => toast('Couldn\'t show file',e.message,'bad'))});
       return;
     }
-    if (!r.warning && (mode === 'move' || !isOriginal(name))) {
-      navList = navList.filter(c => c.name !== name);
-      delete localTrims[name]; delete localMixes[name];
-    }
-    const title = mode === 'move' ? 'File moved' : 'Edited clip saved';
-    toast(title, r.warning || r.name, r.warning ? 'warn' : 'ok', null, r.warning ? 12000 : 4500);
+    navList = navList.filter(c => c.name !== name);
+    delete localTrims[name]; delete localMixes[name];
+    toast('File moved', r.name, 'ok');
     if (next && info.clips.some(c => c.name === next)) openClip(next, null, folder);
     else closeEditor();
   } catch (e) { busy(''); reopen(); toast(exportOnly ? 'Export failed' : 'Couldn\'t organize clip', e.message, 'bad', null, 8000); }
@@ -3048,14 +3607,14 @@ nameIn.addEventListener('blur', async () => {
 $('#copy').onclick = async () => {
   if (!current || !dur) return;
   flushMix();
-  const name = current.name, size = current.size, full = isFull(), plain = full && mixDefault();
+  const name = current.name, size = current.size, full = isFull(), mix = effectiveMix(), plain = full && !mix;
   const est = plain ? size : exactTrimSize(full ? 0 : sel.a, full ? dur : sel.b);
   if (!plain || size > LIMIT()) {
     const big = est == null || est > LIMIT(), secs = Math.max(0, sel.b - sel.a);
     video.pause();
     busy(big ? 'Compressing ' + secs.toFixed(0) + 's to fit Discord… this can take a bit' : 'Preparing your copy…');
     const job = monitorExport();
-    try { const r = await api('/api/copy-trim', full ? {name, job, mix: mixOut()} : {name, job, start: sel.a, end: sel.b, mix: mixOut()});
+    try { const r = await api('/api/copy-trim', full ? {name, job, mix} : {name, job, start: sel.a, end: sel.b, mix});
       busy('');
       toast('Copied ' + mb(r.size) + '! Paste it in Discord with Ctrl+V',
             r.compressed ? 'Compressed to fit Discord. Your original clip is untouched.' : 'Nothing added to your library', 'ok', null, 6000); }
@@ -3086,7 +3645,7 @@ $('#del').onclick = async () => {
 };
 
 document.addEventListener('keydown', ev => {
-  if (isBusy() || $('#folderDialog').open || ev.ctrlKey || ev.metaKey || ev.target.closest('input,select,textarea,[contenteditable=true]')) return;
+  if (isBusy() || $('#folderDialog').open || $('#moveDialog').open || ev.ctrlKey || ev.metaKey || ev.target.closest('input,select,textarea,[contenteditable=true]')) return;
   if (!current) {
     if (ev.key === '/') { $('#search').focus(); ev.preventDefault(); }
     else if (ev.key === 'Escape' && picked.size) clearPicks();
@@ -3122,12 +3681,13 @@ async function poll() {
         newNames.add(e.name);
         toast('Clip saved', e.name, 'ok', {label: 'Open', fn: () => { if (!isBusy()) openClip(e.name); }});
       }
+      if (r.events.some(e => e.type === 'queue')) syncQueue();
       lastEvent = r.last; await loadClips(true);
     }
   } catch (e) {}
   setTimeout(poll, 1000);
 }
-loadClips(true); poll();
+loadClips(true); poll(); syncQueue();
 setInterval(() => { if (!isBusy() && !document.hidden) loadClips(); }, 8000);
 </script></body></html>
 """
